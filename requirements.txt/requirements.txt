@@ -1,4 +1,4 @@
-requests
+requests1
 python-telegram-bot
 aiohttp
 python-dotenv
