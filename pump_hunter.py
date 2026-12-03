@@ -148,7 +148,7 @@ def analyze_pool(network, pool):
         token_addr = pair.get('baseToken', {}).get('address', '')
         symbol = pair.get('baseToken', {}).get('symbol', '???')
         dex = pair.get('dexId', '')
-        if liq < 20000 or vol_5m < 5000 or price == 0:
+        if liq < 3000 or vol_5m < 500 or price == 0:
             return None
         whales, max_whale, total_buy_vol = get_whales(network, pool_addr)
         social_score, social_reasons = get_social_score(symbol, token_addr, network)
@@ -247,7 +247,7 @@ while True:
                     if pool_id in SEEN: continue
                     result = analyze_pool(network, pool)
                     if not result: continue
-                    if result['score'] >= 7:
+                    if result['score'] >= 4:
                         SEEN.add(pool_id)
                         rug_text, rug_score = check_rug(network, result['token_addr'])
                         if rug_score >= 100:
