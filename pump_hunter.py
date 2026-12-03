@@ -148,7 +148,7 @@ def analyze_pool(network, pool):
         token_addr = pair.get('baseToken', {}).get('address', '')
         symbol = pair.get('baseToken', {}).get('symbol', '???')
         dex = pair.get('dexId', '')
-        if liq < 3000 or vol_5m < 500 or price == 0:
+        if liq < 100 or vol_5m < 10 or price == 0:
             return None
         whales, max_whale, total_buy_vol = get_whales(network, pool_addr)
         social_score, social_reasons = get_social_score(symbol, token_addr, network)
