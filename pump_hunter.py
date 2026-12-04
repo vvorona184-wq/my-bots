@@ -157,10 +157,9 @@ def analyze_pool(network, pool):
         token_addr = pair.get('baseToken', {}).get('address', '')
         symbol = pair.get('baseToken', {}).get('symbol', '???')
         dex = pair.get('dexId', '')
-        if liq < 100 or price == 0:
-            whales, max_whale, total_buy_vol = get_whales(network, pool_addr)
-            social_score, social_reasons = get_social_score(symbol, token_addr, network)
-            score = 0; reasons = []
+        whales, max_whale, total_buy_vol = get_whales(network, pool_addr)
+        social_score, social_reasons = get_social_score(symbol, token_addr, network)
+        score = 0; reasons = []
         if vol_5m > 50000: score += 4; reasons.append(f"💥 Объём 5м ${vol_5m:,.0f}")
         elif vol_5m > 20000: score += 3; reasons.append(f"🔥 Объём 5м ${vol_5m:,.0f}")
         elif vol_5m > 10000: score += 2; reasons.append(f"📈 Объём 5м ${vol_5m:,.0f}")
