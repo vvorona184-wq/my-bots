@@ -137,7 +137,7 @@ def analyze_pool(network, pool):
         name = attrs.get('name', 'Unknown')
         pair = get_pair_info(network, pool_addr)
         if not pair:
-            attr = pool.get('attributes', {}).   
+            attr = pool.get('attributes', {})  
             pair = {
             'priceUsd': attr.get('base_token_price_usd', '0'),
             'liquidity': {'usd': float(attr.get('reserve_in_usd', 0) or 0)},
