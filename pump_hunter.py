@@ -254,7 +254,7 @@ while True:
                     if pool_id in SEEN: continue
                     result = analyze_pool(network, pool)
                     if not result: continue
-                    if result['score'] >= 2:
+                    if result['score'] >= 6 and result['liq'] >= 20000:
                         SEEN.add(pool_id)
                         rug_text, rug_score = check_rug(network, result['token_addr'])
                         if rug_score >= 100:
