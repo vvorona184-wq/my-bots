@@ -136,7 +136,16 @@ def analyze_pool(network, pool):
         pool_addr = pool.get('id', '').split('_')[-1]
         name = attrs.get('name', 'Unknown')
         pair = get_pair_info(network, pool_addr)
-        if not pair: return None
+        if not pair:
+    attr = pool.get('attributes', {})
+    pair = {
+        'priceUsd': attr.get('base_token_price_usd', '0'),
+        'liquidity': {'usd': float(attr.get('reserve_in_usd', 0) or 0)},
+        'volume': {'m5': 0},
+        'priceChange': {'m5': 0, 'h1': 0, 'h6': 0, 'h24': 0},
+        'baseToken': {'symbol': attr.get('name', '?')},
+        'txns': {'m5': {'buys': 0, 'sells': 0}}
+    }
         price = float(pair.get('priceUsd', 0) or 0)
         liq = float(pair.get('liquidity', {}).get('usd', 0) or 0)
         vol_5m = float(pair.get('volume', {}).get('m5', 0) or 0)
@@ -148,8 +157,7 @@ def analyze_pool(network, pool):
         token_addr = pair.get('baseToken', {}).get('address', '')
         symbol = pair.get('baseToken', {}).get('symbol', '???')
         dex = pair.get('dexId', '')
-        if liq < 100 or vol_5m < 10 or price == 0:
-            return None
+        if liq < 100 or price == 0:
         whales, max_whale, total_buy_vol = get_whales(network, pool_addr)
         social_score, social_reasons = get_social_score(symbol, token_addr, network)
         score = 0; reasons = []
