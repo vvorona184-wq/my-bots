@@ -140,7 +140,7 @@ def analyze_pool(network, pool):
         name = attrs.get('name', 'Unknown')
         pair = get_pair_info(network, pool_addr)
         if not pair:
-            attr = pool.get('attributes', {})  
+            attr = pool.get('attributes', {})
             pair = {
             'priceUsd': attr.get('base_token_price_usd', '0'),
             'liquidity': {'usd': float(attr.get('reserve_in_usd', 0) or 0)},
@@ -242,7 +242,7 @@ def check_pending():
         if item in PENDING_CHECKS:
             PENDING_CHECKS.remove(item)
 
-send("🤖 Pump Hunter v2.1 ЗАПУЩЕН!")
+send("🤖 Pump Hunter v2.2 STRICT ЗАПУЩЕН!")
 
 while True:
     try:
@@ -257,7 +257,16 @@ while True:
                     if pool_id in SEEN: continue
                     result = analyze_pool(network, pool)
                     if not result: continue
-                    if result['score'] >= 6 and result['liq'] >= 20000:
+                    # === ЖЕСТКИЙ ФИЛЬТР - ТОЛЬКО РЕАЛЬНЫЙ ПАМП ===
+                    is_real_pump = (
+                        result['score'] >= 10
+                        and result['liq'] >= 30000
+                        and result['vol_5m'] >= 20000
+                        and result['buys'] >= max(1, result['sells'] * 2)
+                        and 5 <= result['change_5m'] <= 50
+                        and result['max_whale'] >= 10000
+                    )
+                    if is_real_pump:
                         SEEN.add(pool_id)
                         rug_text, rug_score = check_rug(network, result['token_addr'])
                         if rug_score >= 100:
