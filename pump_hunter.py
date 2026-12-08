@@ -256,6 +256,7 @@ while True:
                     pool_id = pool.get('id', '')
                     if pool_id in SEEN: continue
                     result = analyze_pool(network, pool)
+                    print(f"DEBUG {result['token']} | score={result['score']} liq={int(result['liq'])} vol5m={int(result['vol_5m'])} buys={result['buys']} sells={result['sells']} chg5m={result['change_5m']:.1f}% whale={int(result['max_whale'])}", flush=True)
                     if not result: continue
                     # === ЖЕСТКИЙ ФИЛЬТР - ТОЛЬКО РЕАЛЬНЫЙ ПАМП ===
                     is_real_pump = (
