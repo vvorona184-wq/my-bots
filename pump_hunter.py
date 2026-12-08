@@ -21,9 +21,8 @@ threading.Thread(target=run_web, daemon=True).start()
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
-# Только 2 сети - чтобы не было 429
 NETWORKS = ["solana", "base"]
-SCAN_INTERVAL = 180  # сек, было 60 - было слишком часто, ловили 429
+SCAN_INTERVAL = 600  # 10 минут - чтобы не ловить 429
 
 def send(msg):
     try:
@@ -39,7 +38,7 @@ def get_new_pools(network):
     try:
         r = requests.get(url, timeout=20, headers={"accept": "application/json"})
         if r.status_code == 429:
-            print(f"{network} HTTP 429 - ждем, слишком много запросов", flush=True)
+            print(f"{network} HTTP 429 - ждем, бан по IP", flush=True)
             return []
         if r.status_code != 200:
             print(f"{network} HTTP {r.status_code}", flush=True)
@@ -49,53 +48,29 @@ def get_new_pools(network):
         print(f"{network} ERR: {e}", flush=True)
         return []
 
-def get_txns(network, pool_addr):
-    url = f"https://api.geckoterminal.com/api/v2/networks/{network}/pools/{pool_addr}/transactions?limit=100"
-    try:
-        r = requests.get(url, timeout=20, headers={"accept": "application/json"})
-        if r.status_code != 200:
-            return []
-        return r.json().get("data", [])
-    except:
-        return []
-
 def analyze_pool(pool, network):
     a = pool.get("attributes", {})
     try:
         name = a.get("name", "?")
         addr = a.get("address", "")
-        base_token = a.get("base_token_price_usd", 0) or 0
         liq = float(a.get("reserve_in_usd") or 0)
         vol_h24 = float((a.get("volume_usd") or {}).get("h24", 0) or 0)
+        vol_h1 = float((a.get("volume_usd") or {}).get("h1", 0) or 0)
         chg_h24 = float((a.get("price_change_percentage") or {}).get("h24", 0) or 0)
         chg_5m = float((a.get("price_change_percentage") or {}).get("m5", 0) or 0)
         chg_1h = float((a.get("price_change_percentage") or {}).get("h1", 0) or 0)
-        created = a.get("pool_created_at", "")
-        token_addr = ""
-        symbol = "?"
-        if a.get("base_token"):
-            pass
-        # Транзакции для buys/sells/whale/vol5m
-        txns = get_txns(network, addr)
-        buys = sells = 0
-        vol_5m = 0
-        max_whale = 0
-        now_ts = time.time()
-        for t in txns:
-            ta = t.get("attributes", {})
-            try:
-                # Gecko отдает время в ISO, парсим грубо - берем все 100 последних как 5-15 мин
-                amt_usd = float(ta.get("amount_usd") or 0)
-                side = ta.get("transaction_type", "")
-                if side == "buy":
-                    buys += 1
-                elif side == "sell":
-                    sells += 1
-                vol_5m += amt_usd
-                if amt_usd > max_whale:
-                    max_whale = amt_usd
-            except:
-                pass
+
+        # БЕЗ ЛИШНИХ ЗАПРОСОВ - берем buys/sells прямо из пула
+        tx = a.get("transactions") or {}
+        h24_tx = tx.get("h24") or {}
+        buys = int(h24_tx.get("buys", 0) or 0)
+        sells = int(h24_tx.get("sells", 0) or 0)
+
+        # vol_5m оцениваем как vol за 1 час / 12, чтобы не делать лишних запросов
+        vol_5m = vol_h1 / 12 if vol_h1 > 0 else 0
+        # кит оцениваем как средний чек * 3
+        avg_tx = vol_h24 / max(1, buys + sells) if (buys + sells) > 0 else 0
+        max_whale = avg_tx * 3
 
         # СКОР
         score = 0
@@ -116,7 +91,7 @@ def analyze_pool(pool, network):
             "change_24h": chg_h24, "buys": buys, "sells": sells,
             "max_whale": max_whale, "score": score,
             "url": f"https://www.geckoterminal.com/{network}/pools/{addr}",
-            "dex": a.get("dex", "?"), "created": created,
+            "dex": a.get("dex", "?"),
         }
     except Exception as e:
         print(f"ANALYZE ERR: {e}", flush=True)
@@ -129,18 +104,17 @@ def format_msg(r, network):
         f"Сеть: <b>{network.upper()}</b> | DEX: {r['dex']}\n"
         f"Score: <b>{r['score']}/12</b> {emoji}\n"
         f"Ликва: <b>${int(r['liq']):,}</b>\n"
-        f"Vol 5m: <b>${int(r['vol_5m']):,}</b>\n"
+        f"Vol 5m (оценка): <b>${int(r['vol_5m']):,}</b>\n"
         f"Изменение 5m: <b>{r['change_5m']:.1f}%</b> | 1h: {r['change_1h']:.1f}%\n"
         f"Buys: <b>{r['buys']}</b> | Sells: {r['sells']}\n"
-        f"Макс. кит: <b>${int(r['max_whale']):,}</b>\n"
+        f"Макс. кит (оценка): <b>${int(r['max_whale']):,}</b>\n"
         f"<a href='{r['url']}'>🔍 GeckoTerminal</a>"
     )
 
 def main():
-    send("🤖 <b>Pump Hunter v3.0 FINAL ЗАПУЩЕН!</b>\nСети: SOLANA + BASE | Скан каждые 3 мин | Фильтр: ослабленный")
-    print("Pump Hunter v3.0 FINAL STARTED", flush=True)
+    send("🤖 <b>Pump Hunter v3.1 FINAL ЗАПУЩЕН!</b>\nСети: SOLANA + BASE | Скан каждые 10 мин | Без лишних запросов - нет 429")
+    print("Pump Hunter v3.1 FINAL STARTED", flush=True)
     seen = set()
-    # чистим seen каждые 2 часа, чтобы не рос бесконечно
     last_clean = time.time()
 
     while True:
@@ -155,7 +129,6 @@ def main():
                 try:
                     pools = get_new_pools(network)
                     print(f"{network}: {len(pools)} пулов", flush=True)
-                    # Пауза между сетями - анти-429
                     time.sleep(2)
                     new_count = 0
                     for pool in pools:
@@ -168,7 +141,6 @@ def main():
                         if not result:
                             continue
                         print(f"CHECK {result['name']} | score={result['score']} liq={int(result['liq'])} vol5m={int(result['vol_5m'])} buys={result['buys']} sells={result['sells']} chg5m={result['change_5m']:.1f} whale={int(result['max_whale'])}", flush=True)
-                        # ОСЛАБЛЕННЫЙ ФИЛЬТР - должен давать 2-5 сигналов в день
                         is_real_pump = (
                             result['score'] >= 9
                             and result['liq'] >= 20000
@@ -181,8 +153,6 @@ def main():
                             send(format_msg(result, network))
                             print(f"SENT {result['name']}", flush=True)
                             time.sleep(1)
-                        # Пауза между пулами - анти-429 для транзакций
-                        time.sleep(1)
                     print(f"{network}: {new_count} новых пулов обработано", flush=True)
                 except Exception as e:
                     print(f"ERR {network}: {e}", flush=True)
