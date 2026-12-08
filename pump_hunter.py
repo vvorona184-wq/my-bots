@@ -259,12 +259,12 @@ while True:
                     if not result: continue
                     # === ЖЕСТКИЙ ФИЛЬТР - ТОЛЬКО РЕАЛЬНЫЙ ПАМП ===
                     is_real_pump = (
-                        result['score'] >= 10
-                        and result['liq'] >= 30000
-                        and result['vol_5m'] >= 20000
-                        and result['buys'] >= max(1, result['sells'] * 2)
-                        and 5 <= result['change_5m'] <= 50
-                        and result['max_whale'] >= 10000
+                        result['score'] >= 9
+                        and result['liq'] >= 20000
+                        and result['vol_5m'] >= 10000
+                        and result['buys'] >= max(1, result['sells'] * 1.5)
+                        and 3 <= result['change_5m'] <= 80
+                        and result['max_whale'] >= 5000
                     )
                     if is_real_pump:
                         SEEN.add(pool_id)
