@@ -1,5 +1,19 @@
-import os, time, requests, traceback
+import os, time, requests, traceback, threading
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+# --- Фейковый веб-сервер, чтобы Render не убивал бесплатный Web Service ---
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"OK - bot is alive")
+    def log_message(self, *a): pass
+
+def run_web():
+    port = int(os.environ.get("PORT", 10000))
+    HTTPServer(("0.0.0.0", port), H).serve_forever()
+
+threading.Thread(target=run_web, daemon=True).start()
+# --- конец веб-сервера ---
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
@@ -34,7 +48,7 @@ def get_pools(network):
     return out
 
 def main():
-    send("🤖 <b>Pump Hunter v2.3 TEST ЗАПУЩЕН!</b>")
+    send("🤖 <b>Pump Hunter v2.4 TEST ЗАПУЩЕН!</b>")
     print("STARTED", flush=True)
     time.sleep(10)
     send("✅ <b>ТЕСТ СВЯЗИ</b>\nЕсли ты видишь это - Телеграм работает. Сейчас начнется скан.")
@@ -49,7 +63,6 @@ def main():
                     for pool in pools:
                         if pool["addr"] in seen: continue
                         seen.add(pool["addr"])
-                        # ТЕСТ: шлем ВСЕ пулы с ликвой > 5000, без фильтра
                         if pool["liq"] > 5000:
                             send(f"🚀 <b>ТЕСТ-СИГНАЛ {pool['name']}</b>\nСеть: {net}\nЛиква: ${int(pool['liq'])}\nVol 24h: ${int(pool['vol'])}\nИзм 24h: {pool['chg']:.1f}%\n<a href='{pool['url']}'>GeckoTerminal</a>")
                             print(f"SENT {pool['name']}", flush=True)
