@@ -259,14 +259,7 @@ while True:
                     print(f"DEBUG {result['token']} | score={result['score']} liq={int(result['liq'])} vol5m={int(result['vol_5m'])} buys={result['buys']} sells={result['sells']} chg5m={result['change_5m']:.1f}% whale={int(result['max_whale'])}", flush=True)
                     if not result: continue
                     # === ЖЕСТКИЙ ФИЛЬТР - ТОЛЬКО РЕАЛЬНЫЙ ПАМП ===
-                    is_real_pump = (
-                        result['score'] >= 9
-                        and result['liq'] >= 20000
-                        and result['vol_5m'] >= 10000
-                        and result['buys'] >= max(1, result['sells'] * 1.5)
-                        and 3 <= result['change_5m'] <= 80
-                        and result['max_whale'] >= 5000
-                    )
+                    is_real_pump = True
                     if is_real_pump:
                         SEEN.add(pool_id)
                         rug_text, rug_score = check_rug(network, result['token_addr'])
