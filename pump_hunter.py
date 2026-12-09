@@ -67,10 +67,10 @@ def save_sent():
         with open(SENT_FILE, "w") as f:
             json.dump(sent_tokens, f)
     except Exception as e:
-        log.info(f"save_sent ошибка: {e}")
+        log.info("save_sent ошибка: %s", e)
 
 sent_tokens = load_sent()
-log.info(f"Загружено отправленных токенов: {len(sent_tokens)}")
+log.info("Загружено отправленных токенов: %s", len(sent_tokens))
 
 def load_tracked():
     try:
@@ -92,10 +92,10 @@ def save_tracked():
         with open(TRACKED_FILE, "w") as f:
             json.dump(snapshot, f)
     except Exception as e:
-        log.info(f"save_tracked ошибка: {e}")
+        log.info("save_tracked ошибка: %s", e)
 
 tracked = load_tracked()
-log.info(f"Загружено отслеживаемых токенов: {len(tracked)}")
+log.info("Загружено отслеживаемых токенов: %s", len(tracked))
 
 def load_stats():
     try:
@@ -111,7 +111,7 @@ def save_stats():
         with open(STATS_FILE, "w") as f:
             json.dump(stats, f)
     except Exception as e:
-        log.info(f"save_stats ошибка: {e}")
+        log.info("save_stats ошибка: %s", e)
 
 stats = load_stats()
 
@@ -159,7 +159,7 @@ def start_keepalive():
         server = HTTPServer(("0.0.0.0", port), Handler)
         server.serve_forever()
     except Exception as e:
-        log.info(f"Keepalive ошибка: {e}")
+        log.info("Keepalive ошибка: %s", e)
 
 threading.Thread(target=start_keepalive, daemon=True).start()
 
@@ -170,17 +170,17 @@ def send_telegram(text):
     if len(text) > 4000:
         text = text[:3990] + "…"
     try:
-        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        url = "https://api.telegram.org/bot{}/sendMessage".format(TELEGRAM_TOKEN)
         r = session.post(url, json={
             "chat_id": TELEGRAM_CHAT_ID, "text": text,
             "parse_mode": "HTML", "disable_web_page_preview": True
         }, timeout=15)
         if r.status_code != 200:
-            log.info(f"TELEGRAM FAIL: {r.status_code} {r.text[:200]}")
+            log.info("TELEGRAM FAIL: %s %s", r.status_code, r.text[:200])
             return False
         return True
     except Exception as e:
-        log.info(f"TELEGRAM EXCEPTION: {e}")
+        log.info("TELEGRAM EXCEPTION: %s", e)
         return False
 
 # ─── DexScreener ────────────────────────────────────────────────────────────
@@ -206,11 +206,11 @@ def get_new_tokens_balanced():
         result += by_chain["polygon"][:5]
         return result
     except Exception as e:
-        log.info(f"DexScreener ошибка: {e}")
+        log.info("DexScreener ошибка: %s", e)
         return []
 
 def get_pair_data(token_address):
-    url = f"https://api.dexscreener.com/latest/dex/tokens/{token_address}"
+    url = "https://api.dexscreener.com/latest/dex/tokens/{}".format(token_address)
     try:
         r = session.get(url, timeout=20)
         if r.status_code != 200:
@@ -261,7 +261,7 @@ async def _get_bonding_curve_state(mint: str) -> Optional[dict]:
                 "virtual_token": virtual_token_reserves / 1e6,
             }
     except Exception as e:
-        log.info(f"Bonding curve ошибка {mint}: {e}")
+        log.info("Bonding curve ошибка %s: %s", mint, e)
         return None
 
 curve_cache = {}
@@ -300,9 +300,9 @@ def get_velocity(mint: str) -> Optional[dict]:
     }
 
 # ─── RugCheck (Solana) ──────────────────────────────────────────────────────
-def check_rugcheck(mint: str) -> tuple[bool, list[str]]:
+def check_rugcheck(mint: str) -> tuple:
     try:
-        url = f"https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary"
+        url = "https://api.rugcheck.xyz/v1/tokens/{}/report/summary".format(mint)
         r = session.get(url, timeout=10)
         if r.status_code != 200:
             return False, []
@@ -312,14 +312,14 @@ def check_rugcheck(mint: str) -> tuple[bool, list[str]]:
         reasons = []
         blocked = False
         if score >= 70:
-            reasons.append(f"🚨 RugCheck score {score}/100")
+            reasons.append("🚨 RugCheck score {}/100".format(score))
             blocked = True
         elif score >= 40:
-            reasons.append(f"⚠️ RugCheck score {score}/100")
+            reasons.append("⚠️ RugCheck score {}/100".format(score))
         for risk in risks[:5]:
             name = (risk.get("name") or "").lower()
             if any(x in name for x in ["mint authority", "freeze authority", "honeypot", "rug"]):
-                reasons.append(f"⚠️ {risk.get('name')}")
+                reasons.append("⚠️ {}".format(risk.get('name')))
                 if "honeypot" in name or "rug" in name:
                     blocked = True
         return blocked, reasons
@@ -345,7 +345,7 @@ def check_scam_batch(chain, addresses, batch_size=10):
         batch = addresses[i:i + batch_size]
         try:
             joined = ",".join(batch)
-            url = f"https://api.gopluslabs.io/api/v1/token_security/{cid}?contract_addresses={joined}"
+            url = "https://api.gopluslabs.io/api/v1/token_security/{}?contract_addresses={}".format(cid, joined)
             r = session.get(url, timeout=15)
             if r.status_code != 200:
                 for addr in batch:
@@ -377,7 +377,7 @@ def check_scam_batch(chain, addresses, batch_size=10):
                         reasons.append("💧 LP не заблокирован")
                 results[addr.lower()] = (dangerous, reasons, None)
         except Exception as e:
-            log.info(f"GoPlus batch ошибка: {e}")
+            log.info("GoPlus batch ошибка: %s", e)
             for addr in batch:
                 results[addr.lower()] = (False, [], None)
         time.sleep(0.2)
@@ -421,7 +421,7 @@ def get_elfa_mentions(symbol: str) -> Optional[dict]:
             return cached.get("elfa")
     try:
         url = "https://api.elfa.ai/v2/mentions"
-        headers = {"Authorization": f"Bearer {ELFA_API_KEY}"}
+        headers = {"Authorization": "Bearer {}".format(ELFA_API_KEY)}
         params = {"keywords": symbol, "timeWindow": "1h", "limit": 50}
         r = session.get(url, headers=headers, params=params, timeout=10)
         if r.status_code != 200:
@@ -490,7 +490,7 @@ async def dex_boosts_ws():
                             if addr and chain in ALLOWED_CHAINS:
                                 push_fast(addr, chain)
         except Exception as e:
-            log.info(f"DEX boosts WS ошибка: {e}")
+            log.info("DEX boosts WS ошибка: %s", e)
             await asyncio.sleep(30)
 
 def run_dex_boosts_ws():
@@ -513,5 +513,4 @@ async def pumpfun_ws():
                         if "Instruction: Create" in line:
                             log.info("pump.fun: новый токен (Create) — ждём DexScreener")
                             break
-        except Exception as e:
-            log.info(f"pump.fun WS ошибка:
+        
