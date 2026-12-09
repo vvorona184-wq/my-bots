@@ -10,7 +10,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN",
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
 
 SCAN_INTERVAL = 300
-VERSION = "v4.2-MULTICHAIN"
+VERSION = "v4.3-EARLY-MEGA"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 log = logging.getLogger("pump-hunter")
@@ -51,13 +51,17 @@ def send_telegram(text):
         return
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-        r = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}, timeout=15)
+        r = requests.post(url, json={
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True
+        }, timeout=15)
         log.info(f"TELEGRAM: {r.status_code}")
     except Exception as e:
         log.info(f"TELEGRAM: {e}")
 
 def get_new_tokens_balanced():
-    # Берем 100 свежих и балансируем по сетям
     url = "https://api.dexscreener.com/token-profiles/latest/v1"
     try:
         r = requests.get(url, timeout=20)
@@ -65,7 +69,7 @@ def get_new_tokens_balanced():
             return []
         all_tokens = r.json()
         log.info(f"DexScreener всего: {len(all_tokens)} профилей")
-        # Группируем по сети
+
         by_chain = {"solana": [], "base": [], "bsc": [], "ethereum": [], "other": []}
         for t in all_tokens:
             chain = (t.get("chainId") or "").lower()
@@ -73,8 +77,9 @@ def get_new_tokens_balanced():
                 by_chain[chain].append(t)
             else:
                 by_chain["other"].append(t)
+
         log.info(f"Баланс: sol={len(by_chain['solana'])} base={len(by_chain['base'])} bsc={len(by_chain['bsc'])} eth={len(by_chain['ethereum'])} other={len(by_chain['other'])}")
-        # Берем сбалансированно
+
         result = []
         result += by_chain["solana"][:15]
         result += by_chain["base"][:12]
@@ -103,7 +108,6 @@ def get_pair_data(token_address):
 CHAIN_IDS = {"base": "8453", "bsc": "56", "ethereum": "1", "arbitrum": "42161", "polygon": "137"}
 
 def check_scam(chain, addr):
-    # Для Solana - GoPlus не работает, возвращаем ссылку на RugCheck
     if chain.lower() == "solana":
         return False, [], f"https://rugcheck.xyz/tokens/{addr}"
     cid = CHAIN_IDS.get(chain.lower())
@@ -139,15 +143,18 @@ def scan_once():
     if not tokens:
         return
     log.info(f"Сканируем {len(tokens)} токенов (сбалансированно)")
+
     for t in tokens:
         addr = t.get("tokenAddress", "")
         if not addr or already_sent(addr):
             continue
+
         pair = get_pair_data(addr)
         if not pair:
             continue
+
         try:
-            name = f"{pair.get('baseToken', {}).get('symbol','?')} / {pair.get('quoteToken', {}).get('symbol','')}"
+            name = f"{pair.get('baseToken', {}).get('symbol', '?')} / {pair.get('quoteToken', {}).get('symbol', '')}"
             liq = float(pair.get("liquidity", {}).get("usd") or 0)
             vol_5m = float(pair.get("volume", {}).get("m5") or 0)
             vol_h1 = float(pair.get("volume", {}).get("h1") or 0)
@@ -163,54 +170,133 @@ def scan_once():
             fdv = float(pair.get("fdv") or 0)
             created = pair.get("pairCreatedAt") or 0
             age_min = (int(time.time() * 1000) - created) // 60000 if created else 9999
+
             if age_min > 10000:
                 age_str = "?"
             elif age_min < 60:
                 age_str = f"{age_min} мин"
             else:
-                age_str = f"{age_min//60}ч {age_min%60}мин"
+                age_str = f"{age_min // 60}ч {age_min % 60}мин"
 
-            is_early = age_min <= 30 and 3 <= chg_5m <= 30 and buys_m5 >= 8 and buys_m5 > sells_m5 * 2
-
-            # ===== ФИЛЬТРЫ ПО СЕТЯМ =====
-            # Solana - быстрая, нужны большие цифры
-            # Base / BSC / ETH - медленнее, фильтр мягче
             chain_low = chain.lower()
+
+            # ===== ПОРОГИ В ЗАВИСИМОСТИ ОТ СЕТИ =====
             if chain_low == "solana":
-                min_liq, min_vol, min_buys, min_score = 10000, 1500, 10, 8
-            elif chain_low == "base":
-                min_liq, min_vol, min_buys, min_score = 8000, 800, 8, 6
-            elif chain_low in ("bsc", "ethereum", "arbitrum", "polygon"):
-                min_liq, min_vol, min_buys, min_score = 8000, 800, 8, 6
+                early_min_liq = 7000
+                early_min_vol = 1200
+                early_min_buys = 14
+                normal_min_liq = 12000
+                normal_min_vol = 2500
+                normal_min_buys = 12
+            elif chain_low in ("base", "bsc"):
+                early_min_liq = 6000
+                early_min_vol = 900
+                early_min_buys = 12
+                normal_min_liq = 10000
+                normal_min_vol = 1500
+                normal_min_buys = 10
             else:
-                min_liq, min_vol, min_buys, min_score = 8000, 800, 8, 6
+                early_min_liq = 8000
+                early_min_vol = 1000
+                early_min_buys = 12
+                normal_min_liq = 12000
+                normal_min_vol = 1800
+                normal_min_buys = 10
 
+            # ===== СКОРИНГ =====
             score = 0
-            if liq >= min_liq: score += 2
-            if liq >= 50000: score += 1
-            if vol_5m >= min_vol: score += 2
-            if vol_5m >= 10000: score += 1
-            if buys_m5 >= min_buys: score += 2
-            if buys_m5 >= 30: score += 1
-            if buys_m5 > sells_m5 * 1.2: score += 1
-            if 3 <= chg_5m <= 70: score += 2
-            if chg_h1 > 5: score += 1
-            if age_min <= 30: score += 1
-            if age_min <= 15: score += 1
 
-            is_pump = (
-                score >= min_score
-                and liq >= min_liq
-                and vol_5m >= min_vol
-                and buys_m5 >= min_buys
-                and buys_m5 > sells_m5
-                and 3 <= chg_5m <= 70
-                and chg_h1 > 0
-                and fdv < 5000000
-                and age_min <= 120
+            # Ликвидность
+            if liq >= early_min_liq:
+                score += 2
+            if liq >= 25000:
+                score += 1
+            if liq >= 60000:
+                score += 1
+
+            # Объём 5м
+            if vol_5m >= early_min_vol:
+                score += 2
+            if vol_5m >= 5000:
+                score += 1
+            if vol_5m >= 15000:
+                score += 1
+
+            # Покупки
+            if buys_m5 >= early_min_buys:
+                score += 2
+            if buys_m5 >= 25:
+                score += 1
+            if buys_m5 >= 40:
+                score += 1
+
+            # Соотношение покупок/продаж (очень важно)
+            if sells_m5 == 0 and buys_m5 >= 8:
+                score += 3
+            elif buys_m5 > sells_m5 * 2.5:
+                score += 3
+            elif buys_m5 > sells_m5 * 1.8:
+                score += 2
+            elif buys_m5 > sells_m5 * 1.3:
+                score += 1
+
+            # Рост цены
+            if 6 <= chg_5m <= 40:
+                score += 3
+            elif 3 <= chg_5m <= 55:
+                score += 1
+
+            if chg_h1 > 8:
+                score += 1
+            if chg_h1 > 25:
+                score += 1
+
+            # Возраст (критично для ранней стадии)
+            if 4 <= age_min <= 12:
+                score += 4
+            elif 13 <= age_min <= 22:
+                score += 3
+            elif 23 <= age_min <= 40:
+                score += 1
+
+            # FDV
+            if 0 < fdv < 800000:
+                score += 1
+            if 0 < fdv < 400000:
+                score += 1
+
+            # ===== УСЛОВИЯ =====
+            is_early_mega = (
+                4 <= age_min <= 22
+                and liq >= early_min_liq
+                and vol_5m >= early_min_vol
+                and buys_m5 >= early_min_buys
+                and buys_m5 > sells_m5 * 1.8
+                and 6 <= chg_5m <= 40
+                and fdv < 1500000
+                and score >= 11
             )
 
-            log.info(f"CHECK {name} [{chain}] age={age_str} score={score} liq=${liq:.0f} vol5m=${vol_5m:.0f} chg5m={chg_5m:.1f}% buys={buys_m5}/{sells_m5} early={is_early} pump={is_pump}")
+            is_strong_pump = (
+                age_min <= 90
+                and liq >= normal_min_liq
+                and vol_5m >= normal_min_vol
+                and buys_m5 >= normal_min_buys
+                and buys_m5 > sells_m5 * 1.3
+                and 4 <= chg_5m <= 65
+                and chg_h1 > 0
+                and fdv < 4000000
+                and score >= 9
+                and not is_early_mega
+            )
+
+            is_pump = is_early_mega or is_strong_pump
+
+            log.info(
+                f"CHECK {name} [{chain}] age={age_str} score={score} "
+                f"liq=\( {liq:.0f} vol5m= \){vol_5m:.0f} chg5m={chg_5m:.1f}% "
+                f"buys={buys_m5}/{sells_m5} early_mega={is_early_mega} strong={is_strong_pump}"
+            )
 
             if is_pump:
                 dangerous, scam_reasons, rugcheck = check_scam(chain, addr)
@@ -218,8 +304,14 @@ def scan_once():
                     log.info(f"SKIP СКАМ {name} - {scam_reasons}")
                     mark_sent(addr)
                     continue
+
                 mark_sent(addr)
-                early_tag = "⚡ <b>РАННИЙ ПАМП!</b>\n" if is_early else ""
+
+                if is_early_mega:
+                    early_tag = "⚡⚡ <b>РАННИЙ МЕГАПАМП</b>\n"
+                else:
+                    early_tag = "🔥 <b>СИЛЬНЫЙ ПАМП</b>\n"
+
                 if chain_low == "solana":
                     scam_text = f"\n🔍 <b>Проверь сам:</b> <a href='{rugcheck}'>RugCheck</a>\n"
                 elif scam_reasons:
@@ -233,9 +325,9 @@ def scan_once():
                     f"🪙 <b>{name}</b>\n"
                     f"🌐 Сеть: {chain}\n"
                     f"⏰ Возраст: {age_str}\n"
-                    f"⭐ Скор: {score}/14\n"
+                    f"⭐ Скор: {score}/20\n"
                     f"💧 Ликвидность: ${liq:,.0f}\n"
-                    f"📊 Объем 5м: ${vol_5m:,.0f}\n"
+                    f"📊 Объём 5м: ${vol_5m:,.0f}\n"
                     f"📈 Рост 5м: {chg_5m:.1f}%\n"
                     f"📈 Рост 1ч: {chg_h1:.1f}%\n"
                     f"📈 Рост 24ч: {chg_24h:.1f}%\n"
@@ -247,13 +339,22 @@ def scan_once():
                 )
                 send_telegram(msg)
                 time.sleep(1)
+
         except Exception as e:
             log.info(f"Ошибка {addr}: {e}")
+
         time.sleep(0.7)
 
 def main():
     log.info(f"ЗАПУЩЕН! {VERSION}")
-    send_telegram(f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n🔥 Режим: МУЛЬТИСЕТЕВОЙ\n🌐 Solana: строгий фильтр\n🌐 Base / BSC / ETH: мягкий фильтр\n⏱ Интервал: {SCAN_INTERVAL//60} мин\n⏰ Возраст: до 2ч\n🛡 Антискам: GoPlus + RugCheck")
+    send_telegram(
+        f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n"
+        f"🔥 Режим: РАННИЙ МЕГАПАМП (качественный)\n"
+        f"🌐 Solana / Base / BSC / ETH\n"
+        f"⏱ Интервал: {SCAN_INTERVAL // 60} мин\n"
+        f"⚡ Ранний мегапамп: до 22 мин\n"
+        f"🛡 Антискам: GoPlus + RugCheck"
+    )
     while True:
         try:
             log.info(f"=== СКАН {datetime.now(timezone.utc).strftime('%H:%M:%S')} ===")
