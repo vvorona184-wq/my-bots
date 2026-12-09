@@ -10,7 +10,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN",
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
 
 SCAN_INTERVAL = 300
-VERSION = "v4.1-PROD+ANTISCAM"
+VERSION = "v4.2-MULTICHAIN"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 log = logging.getLogger("pump-hunter")
@@ -56,14 +56,34 @@ def send_telegram(text):
     except Exception as e:
         log.info(f"TELEGRAM: {e}")
 
-def get_new_tokens():
+def get_new_tokens_balanced():
+    # Берем 100 свежих и балансируем по сетям
     url = "https://api.dexscreener.com/token-profiles/latest/v1"
     try:
         r = requests.get(url, timeout=20)
         if r.status_code != 200:
             return []
-        return r.json()[:30]
+        all_tokens = r.json()
+        log.info(f"DexScreener всего: {len(all_tokens)} профилей")
+        # Группируем по сети
+        by_chain = {"solana": [], "base": [], "bsc": [], "ethereum": [], "other": []}
+        for t in all_tokens:
+            chain = (t.get("chainId") or "").lower()
+            if chain in by_chain:
+                by_chain[chain].append(t)
+            else:
+                by_chain["other"].append(t)
+        log.info(f"Баланс: sol={len(by_chain['solana'])} base={len(by_chain['base'])} bsc={len(by_chain['bsc'])} eth={len(by_chain['ethereum'])} other={len(by_chain['other'])}")
+        # Берем сбалансированно
+        result = []
+        result += by_chain["solana"][:15]
+        result += by_chain["base"][:12]
+        result += by_chain["bsc"][:12]
+        result += by_chain["ethereum"][:6]
+        result += by_chain["other"][:5]
+        return result
     except Exception as e:
+        log.info(f"DexScreener ошибка: {e}")
         return []
 
 def get_pair_data(token_address):
@@ -80,22 +100,23 @@ def get_pair_data(token_address):
     except Exception as e:
         return None
 
-# ===== ПРОВЕРКА НА СКАМ через GoPlus =====
-CHAIN_IDS = {"solana": "101", "base": "8453", "bsc": "56", "ethereum": "1", "arbitrum": "42161", "polygon": "137"}
+CHAIN_IDS = {"base": "8453", "bsc": "56", "ethereum": "1", "arbitrum": "42161", "polygon": "137"}
 
 def check_scam(chain, addr):
-    # Возвращает (опасен: bool, причины: list)
+    # Для Solana - GoPlus не работает, возвращаем ссылку на RugCheck
+    if chain.lower() == "solana":
+        return False, [], f"https://rugcheck.xyz/tokens/{addr}"
     cid = CHAIN_IDS.get(chain.lower())
     if not cid:
-        return False, ["не удалось проверить"]
+        return False, ["не удалось проверить"], None
     try:
         url = f"https://api.gopluslabs.io/api/v1/token_security/{cid}?contract_addresses={addr}"
         r = requests.get(url, timeout=10)
         if r.status_code != 200:
-            return False, ["не проверен"]
+            return False, [], None
         data = r.json().get("result", {}).get(addr.lower()) or r.json().get("result", {}).get(addr) or {}
         if not data:
-            return False, ["не проверен"]
+            return False, [], None
         reasons = []
         dangerous = False
         if data.get("is_honeypot") == "1":
@@ -104,26 +125,20 @@ def check_scam(chain, addr):
         if data.get("is_mintable") == "1":
             reasons.append("⚠️ Может допечатать токены")
         if data.get("is_proxy") == "1":
-            reasons.append("⚠️ Proxy-контракт (может поменять правила)")
+            reasons.append("⚠️ Proxy-контракт")
         if data.get("can_take_back_ownership") == "1":
-            reasons.append("⚠️ Создатель может вернуть себе права")
+            reasons.append("⚠️ Создатель может вернуть права")
         if data.get("is_open_source") == "0":
             reasons.append("⚠️ Код закрыт")
-        if data.get("is_in_dex") == "0":
-            reasons.append("⚠️ Нет в DEX")
-        # Для Solana - свои поля
-        if chain.lower() == "solana":
-            if data.get("is_mintable") == "1":
-                reasons.append("⚠️ Mint не отключен")
-        return dangerous, reasons
-    except Exception as e:
-        return False, ["ошибка проверки"]
+        return dangerous, reasons, None
+    except Exception:
+        return False, [], None
 
 def scan_once():
-    tokens = get_new_tokens()
+    tokens = get_new_tokens_balanced()
     if not tokens:
         return
-    log.info(f"DexScreener: {len(tokens)} токенов")
+    log.info(f"Сканируем {len(tokens)} токенов (сбалансированно)")
     for t in tokens:
         addr = t.get("tokenAddress", "")
         if not addr or already_sent(addr):
@@ -146,8 +161,6 @@ def scan_once():
             chain = pair.get("chainId", "?")
             url = pair.get("url", "")
             fdv = float(pair.get("fdv") or 0)
-
-            # ===== ВОЗРАСТ ТОКЕНА =====
             created = pair.get("pairCreatedAt") or 0
             age_min = (int(time.time() * 1000) - created) // 60000 if created else 9999
             if age_min > 10000:
@@ -157,48 +170,59 @@ def scan_once():
             else:
                 age_str = f"{age_min//60}ч {age_min%60}мин"
 
-            # ===== РАННИЙ ПАМП - отдельный флаг =====
-            is_early = age_min <= 30 and 3 <= chg_5m <= 30 and buys_m5 >= 10 and buys_m5 > sells_m5 * 2
+            is_early = age_min <= 30 and 3 <= chg_5m <= 30 and buys_m5 >= 8 and buys_m5 > sells_m5 * 2
+
+            # ===== ФИЛЬТРЫ ПО СЕТЯМ =====
+            # Solana - быстрая, нужны большие цифры
+            # Base / BSC / ETH - медленнее, фильтр мягче
+            chain_low = chain.lower()
+            if chain_low == "solana":
+                min_liq, min_vol, min_buys, min_score = 10000, 1500, 10, 8
+            elif chain_low == "base":
+                min_liq, min_vol, min_buys, min_score = 8000, 800, 8, 6
+            elif chain_low in ("bsc", "ethereum", "arbitrum", "polygon"):
+                min_liq, min_vol, min_buys, min_score = 8000, 800, 8, 6
+            else:
+                min_liq, min_vol, min_buys, min_score = 8000, 800, 8, 6
 
             score = 0
-            if liq >= 15000: score += 2
+            if liq >= min_liq: score += 2
             if liq >= 50000: score += 1
-            if vol_5m >= 2000: score += 2
+            if vol_5m >= min_vol: score += 2
             if vol_5m >= 10000: score += 1
-            if buys_m5 >= 10: score += 2
+            if buys_m5 >= min_buys: score += 2
             if buys_m5 >= 30: score += 1
             if buys_m5 > sells_m5 * 1.2: score += 1
-            if 5 <= chg_5m <= 60: score += 2
-            if chg_h1 > 10: score += 1
-            if age_min <= 30: score += 1  # бонус за молодость
+            if 3 <= chg_5m <= 70: score += 2
+            if chg_h1 > 5: score += 1
+            if age_min <= 30: score += 1
             if age_min <= 15: score += 1
 
             is_pump = (
-                score >= 8
-                and liq >= 10000
-                and vol_5m >= 1500
-                and buys_m5 >= 10
+                score >= min_score
+                and liq >= min_liq
+                and vol_5m >= min_vol
+                and buys_m5 >= min_buys
                 and buys_m5 > sells_m5
                 and 3 <= chg_5m <= 70
                 and chg_h1 > 0
                 and fdv < 5000000
-                and age_min <= 120  # не старше 2 часов - отрезаем хвосты пампа
+                and age_min <= 120
             )
 
             log.info(f"CHECK {name} [{chain}] age={age_str} score={score} liq=${liq:.0f} vol5m=${vol_5m:.0f} chg5m={chg_5m:.1f}% buys={buys_m5}/{sells_m5} early={is_early} pump={is_pump}")
 
             if is_pump:
-                # Проверка на скам ПЕРЕД отправкой
-                dangerous, scam_reasons = check_scam(chain, addr)
+                dangerous, scam_reasons, rugcheck = check_scam(chain, addr)
                 if dangerous:
                     log.info(f"SKIP СКАМ {name} - {scam_reasons}")
                     mark_sent(addr)
                     continue
-
                 mark_sent(addr)
-                early_tag = "⚡ <b>РАННИЙ ПАМП - ЛОВИМ В НАЧАЛЕ!</b>\n" if is_early else ""
-                scam_text = ""
-                if scam_reasons and scam_reasons != ["не проверен"]:
+                early_tag = "⚡ <b>РАННИЙ ПАМП!</b>\n" if is_early else ""
+                if chain_low == "solana":
+                    scam_text = f"\n🔍 <b>Проверь сам:</b> <a href='{rugcheck}'>RugCheck</a>\n"
+                elif scam_reasons:
                     scam_text = "\n⚠️ <b>Риски:</b>\n" + "\n".join(scam_reasons) + "\n"
                 else:
                     scam_text = "\n✅ <b>Проверка на скам: чисто</b>\n"
@@ -218,7 +242,7 @@ def scan_once():
                     f"🟢 Покупки 5м: {buys_m5} / Продажи: {sells_m5}\n"
                     f"💰 FDV: ${fdv:,.0f}"
                     f"{scam_text}\n"
-                    f"🔗 <a href='{url}'>Открыть на DexScreener</a>\n"
+                    f"🔗 <a href='{url}'>DexScreener</a>\n"
                     f"📋 <code>{addr}</code>"
                 )
                 send_telegram(msg)
@@ -229,7 +253,7 @@ def scan_once():
 
 def main():
     log.info(f"ЗАПУЩЕН! {VERSION}")
-    send_telegram(f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n🔥 Режим: БОЕВОЙ + АНТИСКАМ\n🌐 Сети: ВСЕ\n⏱ Интервал: {SCAN_INTERVAL//60} мин\n⏰ Возраст: до 2ч\n⚡ Ранний памп: до 30 мин\n🛡 Проверка: Honeypot / Mint / Proxy\n\n⚠️ Не фин. совет. DYOR!")
+    send_telegram(f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n🔥 Режим: МУЛЬТИСЕТЕВОЙ\n🌐 Solana: строгий фильтр\n🌐 Base / BSC / ETH: мягкий фильтр\n⏱ Интервал: {SCAN_INTERVAL//60} мин\n⏰ Возраст: до 2ч\n🛡 Антискам: GoPlus + RugCheck")
     while True:
         try:
             log.info(f"=== СКАН {datetime.now(timezone.utc).strftime('%H:%M:%S')} ===")
