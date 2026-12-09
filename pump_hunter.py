@@ -6,36 +6,27 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timezone
 
-# ===== НАСТРОЙКИ =====
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN", "") or os.environ.get("BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
 
-SCAN_INTERVAL = 300  # 5 минут - боевой режим быстрее
-VERSION = "v4.0-PROD"
+SCAN_INTERVAL = 300
+VERSION = "v4.1-PROD+ANTISCAM"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 log = logging.getLogger("pump-hunter")
 
-# ===== ЗАЩИТА ОТ ДУБЛЕЙ =====
-# Храним какие токены уже отправляли, чтобы не спамить
-sent_tokens = {}  # адрес -> время отправки
+sent_tokens = {}
 
 def already_sent(addr):
-    if addr in sent_tokens:
-        # Если отправляли меньше 12 часов назад - не отправляем снова
-        if time.time() - sent_tokens[addr] < 12 * 3600:
-            return True
-    return False
+    return addr in sent_tokens and time.time() - sent_tokens[addr] < 12 * 3600
 
 def mark_sent(addr):
     sent_tokens[addr] = time.time()
-    # Чистим старые записи старше 24ч чтобы память не забивалась
     now = time.time()
     for k in list(sent_tokens.keys()):
         if now - sent_tokens[k] > 24 * 3600:
             del sent_tokens[k]
 
-# ===== ФЕЙКОВЫЙ ВЕБ-СЕРВЕР ДЛЯ RENDER =====
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -49,7 +40,6 @@ def start_keepalive():
     port = int(os.environ.get("PORT", 10000))
     try:
         server = HTTPServer(("0.0.0.0", port), Handler)
-        log.info(f"Keepalive сервер на порту {port}")
         server.serve_forever()
     except Exception as e:
         log.info(f"Keepalive ошибка: {e}")
@@ -58,30 +48,22 @@ threading.Thread(target=start_keepalive, daemon=True).start()
 
 def send_telegram(text):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        log.info("TELEGRAM: нет токена")
         return
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-        r = requests.post(url, json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True
-        }, timeout=15)
-        log.info(f"TELEGRAM: отправка -> {r.status_code}")
+        r = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}, timeout=15)
+        log.info(f"TELEGRAM: {r.status_code}")
     except Exception as e:
-        log.info(f"TELEGRAM: ошибка {e}")
+        log.info(f"TELEGRAM: {e}")
 
 def get_new_tokens():
     url = "https://api.dexscreener.com/token-profiles/latest/v1"
     try:
         r = requests.get(url, timeout=20)
         if r.status_code != 200:
-            log.info(f"DexScreener profiles: HTTP {r.status_code}")
             return []
         return r.json()[:30]
     except Exception as e:
-        log.info(f"DexScreener ошибка: {e}")
         return []
 
 def get_pair_data(token_address):
@@ -98,18 +80,53 @@ def get_pair_data(token_address):
     except Exception as e:
         return None
 
+# ===== ПРОВЕРКА НА СКАМ через GoPlus =====
+CHAIN_IDS = {"solana": "101", "base": "8453", "bsc": "56", "ethereum": "1", "arbitrum": "42161", "polygon": "137"}
+
+def check_scam(chain, addr):
+    # Возвращает (опасен: bool, причины: list)
+    cid = CHAIN_IDS.get(chain.lower())
+    if not cid:
+        return False, ["не удалось проверить"]
+    try:
+        url = f"https://api.gopluslabs.io/api/v1/token_security/{cid}?contract_addresses={addr}"
+        r = requests.get(url, timeout=10)
+        if r.status_code != 200:
+            return False, ["не проверен"]
+        data = r.json().get("result", {}).get(addr.lower()) or r.json().get("result", {}).get(addr) or {}
+        if not data:
+            return False, ["не проверен"]
+        reasons = []
+        dangerous = False
+        if data.get("is_honeypot") == "1":
+            reasons.append("🍯 HONEYPOT - НЕЛЬЗЯ ПРОДАТЬ!")
+            dangerous = True
+        if data.get("is_mintable") == "1":
+            reasons.append("⚠️ Может допечатать токены")
+        if data.get("is_proxy") == "1":
+            reasons.append("⚠️ Proxy-контракт (может поменять правила)")
+        if data.get("can_take_back_ownership") == "1":
+            reasons.append("⚠️ Создатель может вернуть себе права")
+        if data.get("is_open_source") == "0":
+            reasons.append("⚠️ Код закрыт")
+        if data.get("is_in_dex") == "0":
+            reasons.append("⚠️ Нет в DEX")
+        # Для Solana - свои поля
+        if chain.lower() == "solana":
+            if data.get("is_mintable") == "1":
+                reasons.append("⚠️ Mint не отключен")
+        return dangerous, reasons
+    except Exception as e:
+        return False, ["ошибка проверки"]
+
 def scan_once():
     tokens = get_new_tokens()
     if not tokens:
-        log.info("Нет новых токенов")
         return
-    log.info(f"DexScreener: {len(tokens)} новых токенов")
+    log.info(f"DexScreener: {len(tokens)} токенов")
     for t in tokens:
         addr = t.get("tokenAddress", "")
-        if not addr:
-            continue
-        if already_sent(addr):
-            log.info(f"SKIP дубль {addr[:8]}...")
+        if not addr or already_sent(addr):
             continue
         pair = get_pair_data(addr)
         if not pair:
@@ -117,8 +134,8 @@ def scan_once():
         try:
             name = f"{pair.get('baseToken', {}).get('symbol','?')} / {pair.get('quoteToken', {}).get('symbol','')}"
             liq = float(pair.get("liquidity", {}).get("usd") or 0)
+            vol_5m = float(pair.get("volume", {}).get("m5") or 0)
             vol_h1 = float(pair.get("volume", {}).get("h1") or 0)
-            vol_5m = float(pair.get("volume", {}).get("m5") or vol_h1 / 12.0)
             chg_5m = float(pair.get("priceChange", {}).get("m5") or 0)
             chg_h1 = float(pair.get("priceChange", {}).get("h1") or 0)
             chg_24h = float(pair.get("priceChange", {}).get("h24") or 0)
@@ -130,7 +147,19 @@ def scan_once():
             url = pair.get("url", "")
             fdv = float(pair.get("fdv") or 0)
 
-            # ===== БОЕВОЙ СКОРИНГ =====
+            # ===== ВОЗРАСТ ТОКЕНА =====
+            created = pair.get("pairCreatedAt") or 0
+            age_min = (int(time.time() * 1000) - created) // 60000 if created else 9999
+            if age_min > 10000:
+                age_str = "?"
+            elif age_min < 60:
+                age_str = f"{age_min} мин"
+            else:
+                age_str = f"{age_min//60}ч {age_min%60}мин"
+
+            # ===== РАННИЙ ПАМП - отдельный флаг =====
+            is_early = age_min <= 30 and 3 <= chg_5m <= 30 and buys_m5 >= 10 and buys_m5 > sells_m5 * 2
+
             score = 0
             if liq >= 15000: score += 2
             if liq >= 50000: score += 1
@@ -141,58 +170,72 @@ def scan_once():
             if buys_m5 > sells_m5 * 1.2: score += 1
             if 5 <= chg_5m <= 60: score += 2
             if chg_h1 > 10: score += 1
+            if age_min <= 30: score += 1  # бонус за молодость
+            if age_min <= 15: score += 1
 
-            # ===== БОЕВОЙ ФИЛЬТР (СТРОГИЙ) =====
             is_pump = (
                 score >= 8
-                and liq >= 15000
-                and vol_5m >= 2000
+                and liq >= 10000
+                and vol_5m >= 1500
                 and buys_m5 >= 10
                 and buys_m5 > sells_m5
                 and 3 <= chg_5m <= 70
                 and chg_h1 > 0
-                and fdv < 5000000  # не берем уже огромные токены
+                and fdv < 5000000
+                and age_min <= 120  # не старше 2 часов - отрезаем хвосты пампа
             )
 
-            log.info(f"CHECK {name} [{chain}] score={score}/12 liq=${liq:.0f} vol5m=${vol_5m:.0f} chg5m={chg_5m:.1f}% buys={buys_m5}/{sells_m5} fdv=${fdv:.0f} pump={is_pump}")
+            log.info(f"CHECK {name} [{chain}] age={age_str} score={score} liq=${liq:.0f} vol5m=${vol_5m:.0f} chg5m={chg_5m:.1f}% buys={buys_m5}/{sells_m5} early={is_early} pump={is_pump}")
 
             if is_pump:
+                # Проверка на скам ПЕРЕД отправкой
+                dangerous, scam_reasons = check_scam(chain, addr)
+                if dangerous:
+                    log.info(f"SKIP СКАМ {name} - {scam_reasons}")
+                    mark_sent(addr)
+                    continue
+
                 mark_sent(addr)
+                early_tag = "⚡ <b>РАННИЙ ПАМП - ЛОВИМ В НАЧАЛЕ!</b>\n" if is_early else ""
+                scam_text = ""
+                if scam_reasons and scam_reasons != ["не проверен"]:
+                    scam_text = "\n⚠️ <b>Риски:</b>\n" + "\n".join(scam_reasons) + "\n"
+                else:
+                    scam_text = "\n✅ <b>Проверка на скам: чисто</b>\n"
+
                 msg = (
-                    f"🚀 <b>СИГНАЛ {VERSION}</b>\n\n"
+                    f"🚀 <b>СИГНАЛ {VERSION}</b>\n"
+                    f"{early_tag}\n"
                     f"🪙 <b>{name}</b>\n"
                     f"🌐 Сеть: {chain}\n"
-                    f"⭐ Скор: {score}/12\n"
+                    f"⏰ Возраст: {age_str}\n"
+                    f"⭐ Скор: {score}/14\n"
                     f"💧 Ликвидность: ${liq:,.0f}\n"
                     f"📊 Объем 5м: ${vol_5m:,.0f}\n"
-                    f"📊 Объем 1ч: ${vol_h1:,.0f}\n"
                     f"📈 Рост 5м: {chg_5m:.1f}%\n"
                     f"📈 Рост 1ч: {chg_h1:.1f}%\n"
                     f"📈 Рост 24ч: {chg_24h:.1f}%\n"
                     f"🟢 Покупки 5м: {buys_m5} / Продажи: {sells_m5}\n"
-                    f"🟢 Покупки 1ч: {buys_h1}\n"
-                    f"💰 FDV: ${fdv:,.0f}\n\n"
+                    f"💰 FDV: ${fdv:,.0f}"
+                    f"{scam_text}\n"
                     f"🔗 <a href='{url}'>Открыть на DexScreener</a>\n"
                     f"📋 <code>{addr}</code>"
                 )
                 send_telegram(msg)
-                log.info(f"SENT {name}")
                 time.sleep(1)
         except Exception as e:
-            log.info(f"Ошибка разбора {addr}: {e}")
+            log.info(f"Ошибка {addr}: {e}")
         time.sleep(0.7)
 
 def main():
-    log.info(f"ЗАПУЩЕН! {VERSION} - БОЕВОЙ РЕЖИМ")
-    send_telegram(f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n🔥 Режим: БОЕВОЙ\n🌐 Сети: ВСЕ (Solana, Base, BSC, ETH)\n⏱ Интервал: {SCAN_INTERVAL//60} мин\n🛡 Фильтр: СТРОГИЙ + защита от дублей\n\n⚠️ Не является финансовым советом. DYOR!")
+    log.info(f"ЗАПУЩЕН! {VERSION}")
+    send_telegram(f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n🔥 Режим: БОЕВОЙ + АНТИСКАМ\n🌐 Сети: ВСЕ\n⏱ Интервал: {SCAN_INTERVAL//60} мин\n⏰ Возраст: до 2ч\n⚡ Ранний памп: до 30 мин\n🛡 Проверка: Honeypot / Mint / Proxy\n\n⚠️ Не фин. совет. DYOR!")
     while True:
         try:
-            now = datetime.now(timezone.utc).strftime("%H:%M:%S")
-            log.info(f"=== СКАН {now} ===")
+            log.info(f"=== СКАН {datetime.now(timezone.utc).strftime('%H:%M:%S')} ===")
             scan_once()
         except Exception as e:
             log.info(f"Ошибка скана: {e}")
-        log.info(f"Сон {SCAN_INTERVAL//60} мин...")
         time.sleep(SCAN_INTERVAL)
 
 if __name__ == "__main__":
