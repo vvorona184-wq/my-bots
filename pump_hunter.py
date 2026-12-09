@@ -1,51 +1,24 @@
 import os
 import time
 import json
-import asyncio
+import requests
 import logging
 import threading
-import requests
-import websockets
-import struct
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timezone
-from typing import Optional
-
-try:
-    from solana.rpc.async_api import AsyncClient
-    from solana.rpc.commitment import Confirmed
-    from solders.pubkey import Pubkey
-    SOLANA_LIBS = True
-except Exception:
-    SOLANA_LIBS = False
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN", "") or os.environ.get("BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
 
-SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "")
-SOLANA_WSS_URL = os.environ.get("SOLANA_WSS_URL", "")
-ENABLE_PUMPFUN_WS = os.environ.get("ENABLE_PUMPFUN_WS", "true").lower() == "true" and bool(SOLANA_WSS_URL) and SOLANA_LIBS
-ENABLE_DEX_BOOSTS_WS = os.environ.get("ENABLE_DEX_BOOSTS_WS", "true").lower() == "true"
-
-ELFA_API_KEY = os.environ.get("ELFA_API_KEY", "")
-CRYPTOPANIC_TOKEN = os.environ.get("CRYPTOPANIC_TOKEN", "")
-ENABLE_ELFA_SOCIAL = os.environ.get("ENABLE_ELFA_SOCIAL", "true").lower() == "true" and bool(ELFA_API_KEY)
-ENABLE_CRYPTOPANIC_NEWS = os.environ.get("ENABLE_CRYPTOPANIC_NEWS", "true").lower() == "true" and bool(CRYPTOPANIC_TOKEN)
-
 SCAN_INTERVAL = 300
-VERSION = "v4.8.0-MEGA"
+VERSION = "v4.7.3"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 log = logging.getLogger("pump-hunter")
 
 ALLOWED_CHAINS = {"solana", "base", "bsc", "ethereum", "arbitrum", "polygon"}
-CHAIN_IDS = {"base": "8453", "bsc": "56", "ethereum": "1", "arbitrum": "42161", "polygon": "137"}
 
-DEDUP_WINDOW = 12 * 3600
 SENT_FILE = "sent_tokens.json"
-TRACKED_FILE = "tracked.json"
-STATS_FILE = "stats.json"
-BACKTEST_FILE = "backtest_done.json"
 
 def load_sent():
     try:
@@ -53,7 +26,7 @@ def load_sent():
             with open(SENT_FILE, "r") as f:
                 data = json.load(f)
                 now = time.time()
-                return {k: v for k, v in data.items() if now - v < DEDUP_WINDOW}
+                return {k: v for k, v in data.items() if now - v < 12 * 3600}
     except Exception:
         pass
     return {}
@@ -62,81 +35,26 @@ def save_sent():
     try:
         with open(SENT_FILE, "w") as f:
             json.dump(sent_tokens, f)
-    except Exception as e:
-        log.info("save_sent ошибка: %s", e)
+    except Exception:
+        pass
 
 sent_tokens = load_sent()
-log.info("Загружено отправленных токенов: %s", len(sent_tokens))
+log.info(f"Загружено отправленных токенов из файла: {len(sent_tokens)}")
 
-def load_tracked():
-    try:
-        if os.path.exists(TRACKED_FILE):
-            with open(TRACKED_FILE, "r") as f:
-                data = json.load(f)
-                now = time.time()
-                return {k: v for k, v in data.items() if now - v.get("time", 0) < 3 * 3600}
-    except Exception:
-        pass
-    return {}
-
-tracked_lock = threading.Lock()
-
-def save_tracked():
-    try:
-        with tracked_lock:
-            snapshot = dict(tracked)
-        with open(TRACKED_FILE, "w") as f:
-            json.dump(snapshot, f)
-    except Exception as e:
-        log.info("save_tracked ошибка: %s", e)
-
-tracked = load_tracked()
-log.info("Загружено отслеживаемых токенов: %s", len(tracked))
-
-def load_stats():
-    try:
-        if os.path.exists(STATS_FILE):
-            with open(STATS_FILE, "r") as f:
-                return json.load(f)
-    except Exception:
-        pass
-    return {"total": 0, "win": 0, "loss": 0, "draw": 0, "total_pnl": 0.0}
-
-def save_stats():
-    try:
-        with open(STATS_FILE, "w") as f:
-            json.dump(stats, f)
-    except Exception as e:
-        log.info("save_stats ошибка: %s", e)
-
-stats = load_stats()
+tracked = {}
+stats = {"total": 0, "win": 0, "loss": 0, "draw": 0, "total_pnl": 0.0}
+_backtest_sent = False
 
 def already_sent(addr):
-    return addr in sent_tokens and time.time() - sent_tokens[addr] < DEDUP_WINDOW
+    return addr in sent_tokens and time.time() - sent_tokens[addr] < 12 * 3600
 
 def mark_sent(addr):
     sent_tokens[addr] = time.time()
     now = time.time()
     for k in list(sent_tokens.keys()):
-        if now - sent_tokens[k] > DEDUP_WINDOW:
+        if now - sent_tokens[k] > 24 * 3600:
             del sent_tokens[k]
     save_sent()
-
-fast_queue = []
-fast_queue_lock = threading.Lock()
-
-def push_fast(addr, chain):
-    if not addr:
-        return
-    with fast_queue_lock:
-        if addr.lower() in {x["addr"].lower() for x in fast_queue}:
-            return
-        fast_queue.append({"addr": addr, "chain": chain.lower(), "ts": time.time()})
-        if len(fast_queue) > 500:
-            fast_queue.pop(0)
-
-session = requests.Session()
-session.headers.update({"User-Agent": "pump-hunter/4.8.0"})
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -153,38 +71,30 @@ def start_keepalive():
         server = HTTPServer(("0.0.0.0", port), Handler)
         server.serve_forever()
     except Exception as e:
-        log.info("Keepalive ошибка: %s", e)
+        log.info(f"Keepalive ошибка: {e}")
 
 threading.Thread(target=start_keepalive, daemon=True).start()
 
 def send_telegram(text):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        return False
-    if len(text) > 4000:
-        text = text[:3990] + "…"
+        return
     try:
-        url = "https://api.telegram.org/bot{}/sendMessage".format(TELEGRAM_TOKEN)
-        r = session.post(url, json={
-            "chat_id": TELEGRAM_CHAT_ID, "text": text,
-            "parse_mode": "HTML", "disable_web_page_preview": True
-        }, timeout=15)
-        if r.status_code != 200:
-            log.info("TELEGRAM FAIL: %s %s", r.status_code, r.text[:200])
-            return False
-        return True
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        r = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}, timeout=15)
+        log.info(f"TELEGRAM: {r.status_code}")
     except Exception as e:
-        log.info("TELEGRAM EXCEPTION: %s", e)
-        return False
+        log.info(f"TELEGRAM: {e}")
 
 def get_new_tokens_balanced():
     url = "https://api.dexscreener.com/token-profiles/latest/v1"
     try:
-        r = session.get(url, timeout=20)
+        r = requests.get(url, timeout=20)
         if r.status_code != 200:
             return []
         all_tokens = r.json()
         all_tokens = [t for t in all_tokens if (t.get("chainId") or "").lower() in ALLOWED_CHAINS]
-        by_chain = {c: [] for c in ALLOWED_CHAINS}
+        log.info(f"DexScreener после фильтра сетей: {len(all_tokens)}")
+        by_chain = {"solana": [], "base": [], "bsc": [], "ethereum": [], "arbitrum": [], "polygon": []}
         for t in all_tokens:
             chain = (t.get("chainId") or "").lower()
             if chain in by_chain:
@@ -198,13 +108,13 @@ def get_new_tokens_balanced():
         result += by_chain["polygon"][:5]
         return result
     except Exception as e:
-        log.info("DexScreener ошибка: %s", e)
+        log.info(f"DexScreener ошибка: {e}")
         return []
 
 def get_pair_data(token_address):
-    url = "https://api.dexscreener.com/latest/dex/tokens/{}".format(token_address)
+    url = f"https://api.dexscreener.com/latest/dex/tokens/{token_address}"
     try:
-        r = session.get(url, timeout=20)
+        r = requests.get(url, timeout=20)
         if r.status_code != 200:
             return None
         pairs = r.json().get("pairs", [])
@@ -212,320 +122,174 @@ def get_pair_data(token_address):
             return None
         pairs = sorted(pairs, key=lambda x: float(x.get("liquidity", {}).get("usd") or 0), reverse=True)
         return pairs[0]
-    except Exception:
-        return None
-
-PUMPFUN_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
-GRADUATION_SOL = 85.0
-
-async def _get_bonding_curve_state(mint: str) -> Optional[dict]:
-    if not SOLANA_RPC_URL or not SOLANA_LIBS:
-        return None
-    try:
-        async with AsyncClient(SOLANA_RPC_URL, commitment=Confirmed) as client:
-            mint_pubkey = Pubkey.from_string(mint)
-            pda, _ = Pubkey.find_program_address(
-                [b"bonding-curve", bytes(mint_pubkey)],
-                Pubkey.from_string(PUMPFUN_PROGRAM_ID)
-            )
-            resp = await client.get_account_info(pda)
-            if not resp.value or not resp.value.data:
-                return None
-            data = resp.value.data
-            if len(data) < 48:
-                return None
-            offset = 8
-            virtual_token_reserves = struct.unpack_from("<Q", data, offset)[0]
-            virtual_sol_reserves = struct.unpack_from("<Q", data, offset + 8)[0]
-            real_token_reserves = struct.unpack_from("<Q", data, offset + 16)[0]
-            real_sol_reserves = struct.unpack_from("<Q", data, offset + 24)[0]
-            complete = data[offset + 40] == 1 if len(data) > offset + 40 else False
-            if complete:
-                return {"progress": 1.0, "real_sol": real_sol_reserves / 1e9, "complete": True, "velocity": None}
-            real_sol = real_sol_reserves / 1e9
-            progress = min(real_sol / GRADUATION_SOL, 1.0)
-            return {
-                "progress": progress,
-                "real_sol": real_sol,
-                "complete": False,
-                "virtual_sol": virtual_sol_reserves / 1e9,
-                "virtual_token": virtual_token_reserves / 1e6,
-            }
     except Exception as e:
-        log.info("Bonding curve ошибка %s: %s", mint, e)
         return None
 
-curve_cache = {}
-curve_cache_lock = threading.Lock()
+CHAIN_IDS = {"base": "8453", "bsc": "56", "ethereum": "1", "arbitrum": "42161", "polygon": "137"}
 
-def get_velocity(mint: str) -> Optional[dict]:
-    loop = asyncio.new_event_loop()
-    try:
-        asyncio.set_event_loop(loop)
-        state = loop.run_until_complete(_get_bonding_curve_state(mint))
-    finally:
-        loop.close()
-    if not state or state.get("complete"):
-        return None
-    now = time.time()
-    with curve_cache_lock:
-        prev = curve_cache.get(mint)
-        curve_cache[mint] = (state["progress"], now)
-        if len(curve_cache) > 2000:
-            for k in list(curve_cache.keys())[:500]:
-                curve_cache.pop(k, None)
-    if not prev:
-        return {"velocity_pct_per_min": None, "eta_min": None, "progress": state["progress"]}
-    prev_progress, prev_ts = prev
-    dt_min = (now - prev_ts) / 60.0
-    if dt_min <= 0:
-        return {"velocity_pct_per_min": None, "eta_min": None, "progress": state["progress"]}
-    velocity = (state["progress"] - prev_progress) / dt_min * 100
-    remaining = 1.0 - state["progress"]
-    eta = (remaining / (velocity / 100)) if velocity > 0.01 else None
-    return {
-        "velocity_pct_per_min": round(velocity, 2),
-        "eta_min": round(eta, 1) if eta else None,
-        "progress": round(state["progress"], 4),
-        "real_sol": round(state["real_sol"], 2),
-    }
-
-def check_rugcheck(mint: str) -> tuple:
-    try:
-        url = "https://api.rugcheck.xyz/v1/tokens/{}/report/summary".format(mint)
-        r = session.get(url, timeout=10)
-        if r.status_code != 200:
-            return False, []
-        data = r.json()
-        score = data.get("score_normalised") or data.get("score") or 0
-        risks = data.get("risks") or []
-        reasons = []
-        blocked = False
-        if score >= 70:
-            reasons.append("🚨 RugCheck score {}/100".format(score))
-            blocked = True
-        elif score >= 40:
-            reasons.append("⚠️ RugCheck score {}/100".format(score))
-        for risk in risks[:5]:
-            name = (risk.get("name") or "").lower()
-            if any(x in name for x in ["mint authority", "freeze authority", "honeypot", "rug"]):
-                reasons.append("⚠️ {}".format(risk.get('name')))
-                if "honeypot" in name or "rug" in name:
-                    blocked = True
-        return blocked, reasons
-    except Exception:
-        return False, []
-
-def check_scam_batch(chain, addresses, batch_size=10):
-    results = {}
-    if not addresses:
-        return results
-    chain_low = chain.lower()
-    if chain_low == "solana":
-        for addr in addresses:
-            results[addr.lower()] = (False, [], None)
-        return results
-    cid = CHAIN_IDS.get(chain_low)
+def check_scam(chain, addr):
+    if chain.lower() == "solana":
+        return False, [], f"https://rugcheck.xyz/tokens/{addr}"
+    cid = CHAIN_IDS.get(chain.lower())
     if not cid:
-        for addr in addresses:
-            results[addr.lower()] = (False, [], None)
-        return results
-    for i in range(0, len(addresses), batch_size):
-        batch = addresses[i:i + batch_size]
-        try:
-            joined = ",".join(batch)
-            url = "https://api.gopluslabs.io/api/v1/token_security/{}?contract_addresses={}".format(cid, joined)
-            r = session.get(url, timeout=15)
-            if r.status_code != 200:
-                for addr in batch:
-                    results[addr.lower()] = (False, [], None)
-                continue
-            result_data = r.json().get("result", {})
-            for addr in batch:
-                data = result_data.get(addr.lower()) or result_data.get(addr) or {}
-                if not data:
-                    results[addr.lower()] = (False, [], None)
-                    continue
-                reasons = []
-                dangerous = False
-                if data.get("is_honeypot") == "1":
-                    reasons.append("🍯 HONEYPOT")
-                    dangerous = True
-                if data.get("is_mintable") == "1":
-                    reasons.append("⚠️ Mintable")
-                if data.get("is_proxy") == "1":
-                    reasons.append("⚠️ Proxy-контракт")
-                if data.get("can_take_back_ownership") == "1":
-                    reasons.append("⚠️ Возврат ownership")
-                if data.get("is_open_source") == "0":
-                    reasons.append("⚠️ Код закрыт")
-                lp_holders = data.get("lp_holders") or []
-                if isinstance(lp_holders, list) and lp_holders:
-                    locked = any(h.get("is_locked") == "1" for h in lp_holders if isinstance(h, dict))
-                    if not locked:
-                        reasons.append("💧 LP не заблокирован")
-                results[addr.lower()] = (dangerous, reasons, None)
-        except Exception as e:
-            log.info("GoPlus batch ошибка: %s", e)
-            for addr in batch:
-                results[addr.lower()] = (False, [], None)
-        time.sleep(0.2)
-    return results
-
-social_cache = {}
-social_cache_lock = threading.Lock()
-SOCIAL_CACHE_TTL = 900
-
-def get_social_links(pair: dict) -> dict:
-    result = {"twitter": None, "telegram": None, "website": None}
-    info = pair.get("info") or {}
-    socials = info.get("socials") or []
-    for s in socials:
-        if not isinstance(s, dict):
-            continue
-        platform = (s.get("platform") or "").lower()
-        url = s.get("url") or s.get("handle") or ""
-        if not url:
-            continue
-        if "twitter" in platform or "x.com" in url:
-            result["twitter"] = url
-        elif "telegram" in platform or "t.me" in url:
-            result["telegram"] = url
-        elif "website" in platform or "web" in platform:
-            result["website"] = url
-    websites = info.get("websites") or []
-    if not result["website"] and websites:
-        result["website"] = websites[0].get("url") if isinstance(websites[0], dict) else None
-    return result
-
-def get_elfa_mentions(symbol: str) -> Optional[dict]:
-    if not ENABLE_ELFA_SOCIAL:
-        return None
-    key = symbol.upper()
-    now = time.time()
-    with social_cache_lock:
-        cached = social_cache.get(key)
-        if cached and now - cached["ts"] < SOCIAL_CACHE_TTL:
-            return cached.get("elfa")
+        return False, [], None
     try:
-        url = "https://api.elfa.ai/v2/mentions"
-        headers = {"Authorization": "Bearer {}".format(ELFA_API_KEY)}
-        params = {"keywords": symbol, "timeWindow": "1h", "limit": 50}
-        r = session.get(url, headers=headers, params=params, timeout=10)
+        url = f"https://api.gopluslabs.io/api/v1/token_security/{cid}?contract_addresses={addr}"
+        r = requests.get(url, timeout=10)
         if r.status_code != 200:
-            result = None
-        else:
-            data = r.json()
-            mentions = data.get("total") or len(data.get("mentions", []))
-            velocity = data.get("velocity_pct")
-            result = {"mentions": int(mentions), "velocity_pct": velocity}
+            return False, [], None
+        data = r.json().get("result", {}).get(addr.lower()) or r.json().get("result", {}).get(addr) or {}
+        if not data:
+            return False, [], None
+        reasons = []
+        dangerous = False
+        if data.get("is_honeypot") == "1":
+            reasons.append("🍯 HONEYPOT - НЕЛЬЗЯ ПРОДАТЬ!")
+            dangerous = True
+        if data.get("is_mintable") == "1":
+            reasons.append("⚠️ Может допечатать токены")
+        if data.get("is_proxy") == "1":
+            reasons.append("⚠️ Proxy-контракт")
+        if data.get("can_take_back_ownership") == "1":
+            reasons.append("⚠️ Создатель может вернуть права")
+        if data.get("is_open_source") == "0":
+            reasons.append("⚠️ Код закрыт")
+        return dangerous, reasons, None
     except Exception:
-        result = None
-    with social_cache_lock:
-        entry = social_cache.setdefault(key, {"ts": now})
-        entry["elfa"] = result
-        entry["ts"] = now
-    return result
-
-def get_cryptopanic_news(symbol: str) -> Optional[dict]:
-    if not ENABLE_CRYPTOPANIC_NEWS:
-        return None
-    key = symbol.upper()
-    now = time.time()
-    with social_cache_lock:
-        cached = social_cache.get(key)
-        if cached and now - cached["ts"] < SOCIAL_CACHE_TTL:
-            return cached.get("news")
-    try:
-        url = "https://cryptopanic.com/api/v1/posts/"
-        params = {"auth_token": CRYPTOPANIC_TOKEN, "currencies": symbol, "filter": "hot", "public": "true"}
-        r = session.get(url, params=params, timeout=10)
-        if r.status_code != 200:
-            result = None
-        else:
-            data = r.json()
-            posts = data.get("results") or []
-            positive = sum(1 for p in posts if p.get("votes", {}).get("positive", 0) > p.get("votes", {}).get("negative", 0))
-            negative = sum(1 for p in posts if p.get("votes", {}).get("negative", 0) > p.get("votes", {}).get("positive", 0))
-            result = {"count": len(posts), "positive": positive, "negative": negative}
-    except Exception:
-        result = None
-    with social_cache_lock:
-        entry = social_cache.setdefault(key, {"ts": now})
-        entry["news"] = result
-        entry["ts"] = now
-    return result
-
-async def dex_boosts_ws():
-    if not ENABLE_DEX_BOOSTS_WS:
-        return
-    while True:
-        try:
-            async with websockets.connect("wss://api.dexscreener.com", ping_interval=30) as ws:
-                log.info("DEX boosts WebSocket подключён")
-                await ws.send(json.dumps({"method": "subscribe", "params": ["/token-boosts/latest/v1"]}))
-                while True:
-                    msg = await asyncio.wait_for(ws.recv(), timeout=60)
-                    payload = json.loads(msg)
-                    data = payload.get("data") or payload.get("payload") or []
-                    if isinstance(data, dict):
-                        data = [data]
-                    for item in data:
-                        if isinstance(item, dict):
-                            addr = item.get("tokenAddress")
-                            chain = (item.get("chainId") or "").lower()
-                            if addr and chain in ALLOWED_CHAINS:
-                                push_fast(addr, chain)
-        except Exception as e:
-            log.info("DEX boosts WS ошибка: %s", e)
-            await asyncio.sleep(30)
-
-def run_dex_boosts_ws():
-    asyncio.run(dex_boosts_ws())
-
-async def pumpfun_ws():
-    if not ENABLE_PUMPFUN_WS:
-        return
-    while True:
-        try:
-            async with websockets.connect(SOLANA_WSS_URL, ping_interval=30) as ws:
-                log.info("pump.fun WebSocket подключён")
-                sub = {"jsonrpc": "2.0", "id": 1, "method": "logsSubscribe", "params": [{"mentions": [PUMPFUN_PROGRAM_ID]}, {"commitment": "confirmed"}]}
-                await ws.send(json.dumps(sub))
-                while True:
-                    msg = await asyncio.wait_for(ws.recv(), timeout=60)
-                    data = json.loads(msg)
-                    logs = data.get("params", {}).get("result", {}).get("value", {}).get("logs", [])
-                    for line in logs:
-                        if "Instruction: Create" in line:
-                            log.info("pump.fun: новый токен (Create) — ждём DexScreener")
-                            break
-        except Exception as e:
-            log.info("pump.fun WS ошибка: %s", e)
-            await asyncio.sleep(30)
-
-def run_pumpfun_ws():
-    asyncio.run(pumpfun_ws())
+        return False, [], None
 
 def run_forward_test():
-    if os.path.exists(BACKTEST_FILE):
+    global _backtest_sent
+    if _backtest_sent:
         return
-    try:
-        with open(BACKTEST_FILE, "w") as f:
-            json.dump({"ts": time.time()}, f)
-    except Exception:
-        pass
+    _backtest_sent = True
     try:
         log.info("=== ФОРВАРД-ТЕСТ старт ===")
-        send_telegram("🧪 <b>ФОРВАРД-ТЕСТ {}</b>\nБеру 20 свежих токенов, запоминаю цену.\nЧерез 1 час честно напишу что стало.".format(VERSION))
+        send_telegram(f"🧪 <b>ФОРВАРД-ТЕСТ {VERSION}</b>\nБеру 20 свежих токенов, запоминаю цену.\nЧерез 1 час честно напишу что стало.")
         tokens = get_new_tokens_balanced()[:20]
         test_track = {}
         for t in tokens:
             addr = t.get("tokenAddress", "")
-            if not addr: continue
+            if not addr:
+                continue
             pair = get_pair_data(addr)
-            if not pair: continue
+            if not pair:
+                continue
             try:
                 price = float(pair.get("priceUsd") or 0)
                 name = pair.get("baseToken", {}).get("symbol", "?")
-       
+                test_track[addr] = {"name": name, "price": price}
+            except Exception:
+                continue
+            time.sleep(0.3)
+        log.info(f"Форвард-тест: запомнил {len(test_track)} токенов, жду 1ч")
+        time.sleep(3600)
+        wins = 0
+        total = 0
+        total_pnl = 0
+        for addr, info in test_track.items():
+            pair = get_pair_data(addr)
+            if not pair:
+                continue
+            try:
+                new_price = float(pair.get("priceUsd") or 0)
+                if info["price"] > 0 and new_price > 0:
+                    pnl = (new_price - info["price"]) / info["price"] * 100
+                    total += 1
+                    total_pnl += pnl
+                    if pnl > 10:
+                        wins += 1
+            except Exception:
+                continue
+            time.sleep(0.3)
+        winrate = (wins / total * 100) if total else 0
+        avg = (total_pnl / total) if total else 0
+        msg = f"🧪 <b>ФОРВАРД-ТЕСТ ИТОГ (1ч)</b>\nПроверено: {total} токенов\nВыросли >10%: {wins}\nВинрейт рынка: {winrate:.0f}%\nСредний PnL рынка: {avg:+.1f}%"
+        send_telegram(msg)
+        log.info(f"Форвард-тест итог: {total} / wins {wins} / {winrate:.0f}% / avg {avg:.1f}%")
+    except Exception as e:
+        log.info(f"Форвард-тест ошибка: {e}")
+
+def check_tracked():
+    if not tracked:
+        return
+    now = time.time()
+    for addr, info in list(tracked.items()):
+        if now - info["time"] < 3600:
+            continue
+        pair = get_pair_data(addr)
+        if not pair:
+            del tracked[addr]
+            continue
+        try:
+            new_price = float(pair.get("priceUsd") or 0)
+            old_price = info["price"]
+            if old_price > 0 and new_price > 0:
+                pnl = (new_price - old_price) / old_price * 100
+                emoji = "🟢" if pnl > 10 else "🔴" if pnl < -10 else "➖"
+                stats["total"] += 1
+                stats["total_pnl"] += pnl
+                if pnl > 10:
+                    stats["win"] += 1
+                elif pnl < -10:
+                    stats["loss"] += 1
+                else:
+                    stats["draw"] += 1
+                avg_pnl = stats["total_pnl"] / stats["total"] if stats["total"] else 0
+                winrate = stats["win"] / stats["total"] * 100 if stats["total"] else 0
+                msg = (
+                    f"📊 <b>ИТОГ СИГНАЛА (1ч)</b>\n\n"
+                    f"🪙 <b>{info['name']}</b>\n🌐 {info['chain']}\n"
+                    f"💵 Вход: ${old_price:.8f} -> Выход: ${new_price:.8f}\n"
+                    f"{emoji} Изменение: {pnl:+.1f}%\n"
+                    f"{'✅ Сработал!' if pnl > 10 else '❌ Не сработал' if pnl < -10 else '➖ Боковик'}\n\n"
+                    f"📈 <b>ОБЩАЯ СТАТА ФИЛЬТРА:</b>\n"
+                    f"Всего сигналов: {stats['total']}\n"
+                    f"Побед: {stats['win']} | Поражений: {stats['loss']}\n"
+                    f"Винрейт фильтра: {winrate:.0f}% (рынок: 26%)\n"
+                    f"Средний PnL фильтра: {avg_pnl:+.1f}% (рынок: +20.4%)"
+                )
+                send_telegram(msg)
+                log.info(f"TRACKED {info['name']} {pnl:+.1f}% | стата {stats}")
+        except Exception as e:
+            log.info(f"Tracked ошибка: {e}")
+        del tracked[addr]
+
+def scan_once():
+    tokens = get_new_tokens_balanced()
+    if not tokens:
+        return
+    log.info(f"Сканируем {len(tokens)} токенов")
+    for t in tokens:
+        addr = t.get("tokenAddress", "")
+        if not addr or already_sent(addr):
+            continue
+        pair = get_pair_data(addr)
+        if not pair:
+            continue
+        try:
+            name = f"{pair.get('baseToken', {}).get('symbol', '?')} / {pair.get('quoteToken', {}).get('symbol', '')}"
+            liq = float(pair.get("liquidity", {}).get("usd") or 0)
+            vol_5m = float(pair.get("volume", {}).get("m5") or 0)
+            chg_5m = float(pair.get("priceChange", {}).get("m5") or 0)
+            chg_h1 = float(pair.get("priceChange", {}).get("h1") or 0)
+            chg_24h = float(pair.get("priceChange", {}).get("h24") or 0)
+            price_usd = float(pair.get("priceUsd") or 0)
+            tx = pair.get("txns", {})
+            buys_m5 = int(tx.get("m5", {}).get("buys") or 0)
+            sells_m5 = int(tx.get("m5", {}).get("sells") or 0)
+            chain = pair.get("chainId", "?")
+            url = pair.get("url", "")
+            fdv = float(pair.get("fdv") or 0)
+            created = pair.get("pairCreatedAt") or 0
+            age_min = (int(time.time() * 1000) - created) // 60000 if created else 9999
+            if age_min > 10000:
+                age_str = "?"
+            elif age_min < 60:
+                age_str = f"{age_min} мин"
+            else:
+                age_str = f"{age_min // 60}ч {age_min % 60}мин"
+            chain_low = chain.lower()
+            if chain_low not in ALLOWED_CHAINS:
+                continue
+            # ===== v4.7.3: ФИЛЬТР ВЕРШИНЫ - не ловим памп который уже вырос >80% за час
