@@ -5,19 +5,21 @@ import logging
 from datetime import datetime, timezone
 
 # ===== НАСТРОЙКИ =====
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+# Поддерживает оба названия: TOKEN и TELEGRAM_TOKEN, CHAT_ID и TELEGRAM_CHAT_ID
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN", "") or os.environ.get("BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
+
 # Только Solana пока Base в бане
 NETWORKS = ["solana"]
 SCAN_INTERVAL = 600  # 10 минут
-VERSION = "v3.1-TEST"
+VERSION = "v3.1-TEST-FIX"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 log = logging.getLogger("pump-hunter")
 
 def send_telegram(text):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        log.info("TELEGRAM: нет токена / chat_id")
+        log.info(f"TELEGRAM: нет токена / chat_id | TOKEN={'есть' if TELEGRAM_TOKEN else 'НЕТ'} CHAT_ID={'есть' if TELEGRAM_CHAT_ID else 'НЕТ'}")
         return
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -27,7 +29,7 @@ def send_telegram(text):
             "parse_mode": "HTML",
             "disable_web_page_preview": True
         }, timeout=15)
-        log.info(f"TELEGRAM: отправка -> {r.status_code}")
+        log.info(f"TELEGRAM: отправка -> {r.status_code} {r.text[:200]}")
     except Exception as e:
         log.info(f"TELEGRAM: ошибка {e}")
 
@@ -124,6 +126,7 @@ def scan_once():
 
 def main():
     log.info(f"ЗАПУЩЕН! {VERSION} - Networks: {NETWORKS}")
+    log.info(f"TOKEN: {'есть' if TELEGRAM_TOKEN else 'НЕТ'} | CHAT_ID: {'есть' if TELEGRAM_CHAT_ID else 'НЕТ'}")
     send_telegram(f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n🌐 Сети: {', '.join(NETWORKS)}\n⏱ Интервал: {SCAN_INTERVAL//60} мин\n🧪 Режим: ТЕСТОВЫЙ ФИЛЬТР")
     while True:
         try:
