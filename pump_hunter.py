@@ -498,11 +498,13 @@ def check_tracked():
                 avg_pnl = stats["total_pnl"] / stats["total"] if stats["total"] else 0
                 winrate = stats["win"] / stats["total"] * 100 if stats["total"] else 0
                 msg = (
-                    f"📊 <b>ИТОГ СИГНАЛА (1ч)</b>\n\n"
-                    f"🪙 <b>{info['name']}</b>\n🌐 {info['chain']}\n"
-                    f"{emoji} Изменение: {pnl:+.1f}%\n"
-                    f"{'✅ Сработал!' if pnl > 10 else '❌ Не сработал' if pnl < -10 else '➖ Боковик'}\n\n"
-                    f"📈 <b>ОБЩАЯ СТАТА ФИЛЬТРА:</b>\n"
-                    f"Всего сигналов: {stats['total']}\n"
-                    f"Побед: {stats['win']} | Поражений: {stats['loss']}\n"
-                    f"Винрей
+    f"📊 <b>ИТОГ СИГНАЛА (1ч)</b>\n\n"
+    f"🪙 <b>{info['name']}</b>\n🌐 {info['chain']}\n"
+    f"{emoji} Изменение: {pnl:+.1f}%\n"
+    f"{'✅ Сработал!' if pnl > 10 else '❌ Не сработал' if pnl < -10 else '➖ Боковик'}\n\n"
+    f"📈 <b>ОБЩАЯ СТАТА ФИЛЬТРА:</b>\n"
+    f"Всего сигналов: {stats['total']}\n"
+    f"Побед: {stats['win']} | Поражений: {stats['loss']}\n"
+    f"Винрейт фильтра: {winrate:.0f}% (рынок: 26%)\n"
+    f"Средний PnL фильтра: {avg_pnl:+.1f}% (рынок: +20.4%)"
+        )
