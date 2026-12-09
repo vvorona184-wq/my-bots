@@ -1,5 +1,6 @@
 import os
 import time
+import json
 import requests
 import logging
 import threading
@@ -10,14 +11,39 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN",
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
 
 SCAN_INTERVAL = 300
-VERSION = "v4.7.1-FIXED"
+VERSION = "v4.7.2-FIXED2"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 log = logging.getLogger("pump-hunter")
 
 ALLOWED_CHAINS = {"solana", "base", "bsc", "ethereum", "arbitrum", "polygon"}
 
-sent_tokens = {}
+# ===== ФИКС 2: ЗАЩИТА ОТ ДУБЛЕЙ ПОСЛЕ ПЕРЕЗАПУСКА =====
+# Храним отправленные токены в файле, а не только в памяти
+SENT_FILE = "sent_tokens.json"
+
+def load_sent():
+    try:
+        if os.path.exists(SENT_FILE):
+            with open(SENT_FILE, "r") as f:
+                data = json.load(f)
+                # Убираем старше 12ч
+                now = time.time()
+                return {k: v for k, v in data.items() if now - v < 12 * 3600}
+    except Exception:
+        pass
+    return {}
+
+def save_sent():
+    try:
+        with open(SENT_FILE, "w") as f:
+            json.dump(sent_tokens, f)
+    except Exception:
+        pass
+
+sent_tokens = load_sent()
+log.info(f"Загружено отправленных токенов из файла: {len(sent_tokens)}")
+
 tracked = {}
 stats = {"total": 0, "win": 0, "loss": 0, "draw": 0, "total_pnl": 0.0}
 _backtest_sent = False
@@ -31,6 +57,7 @@ def mark_sent(addr):
     for k in list(sent_tokens.keys()):
         if now - sent_tokens[k] > 24 * 3600:
             del sent_tokens[k]
+    save_sent()
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -269,6 +296,9 @@ def scan_once():
                 continue
             if chg_h1 > 300:
                 continue
+            # ===== ФИКС 1: Жесткий потолок 90 мин для ВСЕХ =====
+            if age_min > 90:
+                continue
             if chain_low == "solana":
                 early_min_liq, early_min_vol, early_min_buys = 7000, 1200, 14
                 normal_min_liq, normal_min_vol, normal_min_buys = 12000, 2500, 12
@@ -306,13 +336,13 @@ def scan_once():
             elif 23 <= age_min <= 40: score += 1
             if 0 < fdv < 800000: score += 1
             if 0 < fdv < 400000: score += 1
-            # ===== ФИКС 1: Скор не больше 20 =====
             score = min(score, 20)
-            # ===== ФИКС 2: Детектор накрутки =====
-            is_wash = buys_m5 > 200 and avg_buy_size < 100
+            # ===== ФИКС 3: Накрутка только для НЕ-Solana =====
+            # На Solana 600 покупок по $33 - это норма pump.fun, не накрутка
+            is_wash = (chain_low != "solana" and buys_m5 > 200 and avg_buy_size < 100)
             is_early_mega = (4 <= age_min <= 22 and liq >= early_min_liq and vol_5m >= early_min_vol and buys_m5 >= early_min_buys and buys_m5 > sells_m5 * 1.8 and 6 <= chg_5m <= 40 and fdv < 1500000 and score >= 11)
             is_strong_pump = (age_min <= 90 and liq >= normal_min_liq and vol_5m >= normal_min_vol and buys_m5 >= normal_min_buys and buys_m5 > sells_m5 * 1.3 and 4 <= chg_5m <= 65 and chg_h1 > 0 and fdv < 4000000 and score >= 9)
-            is_big_buyer = (age_min <= 120 and liq >= 5000 and vol_5m >= 2000 and buys_m5 >= 6 and avg_buy_size >= 180 and buys_m5 > sells_m5 * 1.3 and chg_5m > 0)
+            is_big_buyer = (age_min <= 90 and liq >= 5000 and vol_5m >= 2000 and buys_m5 >= 6 and avg_buy_size >= 180 and buys_m5 > sells_m5 * 1.3 and chg_5m > 0)
             is_clean_demand = (age_min <= 90 and liq >= 5000 and vol_5m >= 1500 and buys_m5 >= 10 and sells_m5 <= max(2, buys_m5 * 0.25) and chg_5m >= 3)
             is_whale = (age_min <= 60 and liq >= 10000 and vol_5m >= 3000 and buys_m5 >= 5 and avg_buy_size >= 1000 and buys_m5 > sells_m5 * 1.3 and chg_5m > 0)
             tags = []
@@ -327,7 +357,7 @@ def scan_once():
             if is_whale:
                 tags.append("🐳 <b>КИТ ЗАШЕЛ! Средний чек $1000+</b>")
             if is_wash:
-                tags.append("⚠️ <b>ПОДОЗРЕНИЕ НА НАКРУТКУ - много мелких покупок</b>")
+                tags.append("⚠️ <b>ПОДОЗРЕНИЕ НА НАКРУТКУ</b>")
             if not tags:
                 continue
             if not (is_early_mega or is_strong_pump or is_whale or (is_big_buyer and is_clean_demand) or score >= 10):
@@ -363,7 +393,7 @@ def scan_once():
 
 def main():
     log.info(f"ЗАПУЩЕН! {VERSION}")
-    send_telegram(f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n🔥 Фикс скора (max 20)\n⚠️ Детектор накрутки\n📊 Сравнение с рынком: 26% / +20.4%")
+    send_telegram(f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n🔥 Возраст max 90 мин для всех\n🛡 Дубли не приходят после перезапуска\n⚠️ Накрутка только для Base/BSC/ETH (не Solana)")
     threading.Thread(target=run_forward_test, daemon=True).start()
     while True:
         try:
