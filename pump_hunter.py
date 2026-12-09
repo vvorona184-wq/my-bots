@@ -387,4 +387,4 @@ def scan_once():
                 early_min_buys = 14
                 normal_min_liq = 12000
                 normal_min_vol = 2500
-                normal_min_bu
+                normal_min_buys = 12
