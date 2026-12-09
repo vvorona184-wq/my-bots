@@ -10,7 +10,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN",
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
 
 SCAN_INTERVAL = 300
-VERSION = "v4.3-EARLY-MEGA"
+VERSION = "v4.4-SIGNALS"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 log = logging.getLogger("pump-hunter")
@@ -157,14 +157,12 @@ def scan_once():
             name = f"{pair.get('baseToken', {}).get('symbol', '?')} / {pair.get('quoteToken', {}).get('symbol', '')}"
             liq = float(pair.get("liquidity", {}).get("usd") or 0)
             vol_5m = float(pair.get("volume", {}).get("m5") or 0)
-            vol_h1 = float(pair.get("volume", {}).get("h1") or 0)
             chg_5m = float(pair.get("priceChange", {}).get("m5") or 0)
             chg_h1 = float(pair.get("priceChange", {}).get("h1") or 0)
             chg_24h = float(pair.get("priceChange", {}).get("h24") or 0)
             tx = pair.get("txns", {})
             buys_m5 = int(tx.get("m5", {}).get("buys") or 0)
             sells_m5 = int(tx.get("m5", {}).get("sells") or 0)
-            buys_h1 = int(tx.get("h1", {}).get("buys") or 0)
             chain = pair.get("chainId", "?")
             url = pair.get("url", "")
             fdv = float(pair.get("fdv") or 0)
@@ -180,57 +178,35 @@ def scan_once():
 
             chain_low = chain.lower()
 
-            # ===== ПОРОГИ В ЗАВИСИМОСТИ ОТ СЕТИ =====
+            # ===== ПОРОГИ =====
             if chain_low == "solana":
-                early_min_liq = 7000
-                early_min_vol = 1200
-                early_min_buys = 14
-                normal_min_liq = 12000
-                normal_min_vol = 2500
-                normal_min_buys = 12
+                early_min_liq, early_min_vol, early_min_buys = 7000, 1200, 14
+                normal_min_liq, normal_min_vol, normal_min_buys = 12000, 2500, 12
             elif chain_low in ("base", "bsc"):
-                early_min_liq = 6000
-                early_min_vol = 900
-                early_min_buys = 12
-                normal_min_liq = 10000
-                normal_min_vol = 1500
-                normal_min_buys = 10
+                early_min_liq, early_min_vol, early_min_buys = 6000, 900, 12
+                normal_min_liq, normal_min_vol, normal_min_buys = 10000, 1500, 10
             else:
-                early_min_liq = 8000
-                early_min_vol = 1000
-                early_min_buys = 12
-                normal_min_liq = 12000
-                normal_min_vol = 1800
-                normal_min_buys = 10
+                early_min_liq, early_min_vol, early_min_buys = 8000, 1000, 12
+                normal_min_liq, normal_min_vol, normal_min_buys = 12000, 1800, 10
+
+            # Средний размер покупки (примерный)
+            avg_buy_size = vol_5m / buys_m5 if buys_m5 > 0 else 0
 
             # ===== СКОРИНГ =====
             score = 0
 
-            # Ликвидность
-            if liq >= early_min_liq:
-                score += 2
-            if liq >= 25000:
-                score += 1
-            if liq >= 60000:
-                score += 1
+            if liq >= early_min_liq: score += 2
+            if liq >= 25000: score += 1
+            if liq >= 60000: score += 1
 
-            # Объём 5м
-            if vol_5m >= early_min_vol:
-                score += 2
-            if vol_5m >= 5000:
-                score += 1
-            if vol_5m >= 15000:
-                score += 1
+            if vol_5m >= early_min_vol: score += 2
+            if vol_5m >= 5000: score += 1
+            if vol_5m >= 15000: score += 1
 
-            # Покупки
-            if buys_m5 >= early_min_buys:
-                score += 2
-            if buys_m5 >= 25:
-                score += 1
-            if buys_m5 >= 40:
-                score += 1
+            if buys_m5 >= early_min_buys: score += 2
+            if buys_m5 >= 25: score += 1
+            if buys_m5 >= 40: score += 1
 
-            # Соотношение покупок/продаж (очень важно)
             if sells_m5 == 0 and buys_m5 >= 8:
                 score += 3
             elif buys_m5 > sells_m5 * 2.5:
@@ -240,32 +216,20 @@ def scan_once():
             elif buys_m5 > sells_m5 * 1.3:
                 score += 1
 
-            # Рост цены
-            if 6 <= chg_5m <= 40:
-                score += 3
-            elif 3 <= chg_5m <= 55:
-                score += 1
+            if 6 <= chg_5m <= 40: score += 3
+            elif 3 <= chg_5m <= 55: score += 1
 
-            if chg_h1 > 8:
-                score += 1
-            if chg_h1 > 25:
-                score += 1
+            if chg_h1 > 8: score += 1
+            if chg_h1 > 25: score += 1
 
-            # Возраст (критично для ранней стадии)
-            if 4 <= age_min <= 12:
-                score += 4
-            elif 13 <= age_min <= 22:
-                score += 3
-            elif 23 <= age_min <= 40:
-                score += 1
+            if 4 <= age_min <= 12: score += 4
+            elif 13 <= age_min <= 22: score += 3
+            elif 23 <= age_min <= 40: score += 1
 
-            # FDV
-            if 0 < fdv < 800000:
-                score += 1
-            if 0 < fdv < 400000:
-                score += 1
+            if 0 < fdv < 800000: score += 1
+            if 0 < fdv < 400000: score += 1
 
-            # ===== УСЛОВИЯ =====
+            # ===== СИГНАЛЫ =====
             is_early_mega = (
                 4 <= age_min <= 22
                 and liq >= early_min_liq
@@ -287,58 +251,93 @@ def scan_once():
                 and chg_h1 > 0
                 and fdv < 4000000
                 and score >= 9
-                and not is_early_mega
             )
 
-            is_pump = is_early_mega or is_strong_pump
+            # Крупный покупатель (средний чек покупки высокий)
+            is_big_buyer = (
+                age_min <= 120
+                and liq >= 5000
+                and vol_5m >= 2000
+                and buys_m5 >= 6
+                and avg_buy_size >= 180          # средний размер покупки от $180
+                and buys_m5 > sells_m5
+                and chg_5m > 0
+            )
+
+            # Чистый спрос (очень мало продаж)
+            is_clean_demand = (
+                age_min <= 90
+                and liq >= 5000
+                and vol_5m >= 1500
+                and buys_m5 >= 10
+                and sells_m5 <= max(2, buys_m5 * 0.25)   # продаж очень мало
+                and chg_5m >= 3
+            )
+
+            # Основные сигналы, которые отправляем
+            tags = []
+            if is_early_mega:
+                tags.append("⚡⚡ <b>РАННИЙ МЕГАПАМП</b>")
+            elif is_strong_pump:
+                tags.append("🔥 <b>СИЛЬНЫЙ ПАМП</b>")
+
+            if is_big_buyer:
+                tags.append("🐋 <b>КРУПНЫЙ ПОКУПАТЕЛЬ</b>")
+            if is_clean_demand:
+                tags.append("💎 <b>ЧИСТЫЙ СПРОС</b>")
+
+            # Отправляем только если есть хотя бы один сильный тег
+            if not tags:
+                continue
+
+            # Чтобы не спамить совсем слабыми связками
+            if not (is_early_mega or is_strong_pump or (is_big_buyer and is_clean_demand) or score >= 10):
+                continue
 
             log.info(
                 f"CHECK {name} [{chain}] age={age_str} score={score} "
-                f"liq=\( {liq:.0f} vol5m= \){vol_5m:.0f} chg5m={chg_5m:.1f}% "
-                f"buys={buys_m5}/{sells_m5} early_mega={is_early_mega} strong={is_strong_pump}"
+                f"liq=\( {liq:.0f} vol5m= \){vol_5m:.0f} avg_buy=${avg_buy_size:.0f} "
+                f"buys={buys_m5}/{sells_m5} tags={tags}"
             )
 
-            if is_pump:
-                dangerous, scam_reasons, rugcheck = check_scam(chain, addr)
-                if dangerous:
-                    log.info(f"SKIP СКАМ {name} - {scam_reasons}")
-                    mark_sent(addr)
-                    continue
-
+            dangerous, scam_reasons, rugcheck = check_scam(chain, addr)
+            if dangerous:
+                log.info(f"SKIP СКАМ {name} - {scam_reasons}")
                 mark_sent(addr)
+                continue
 
-                if is_early_mega:
-                    early_tag = "⚡⚡ <b>РАННИЙ МЕГАПАМП</b>\n"
-                else:
-                    early_tag = "🔥 <b>СИЛЬНЫЙ ПАМП</b>\n"
+            mark_sent(addr)
 
-                if chain_low == "solana":
-                    scam_text = f"\n🔍 <b>Проверь сам:</b> <a href='{rugcheck}'>RugCheck</a>\n"
-                elif scam_reasons:
-                    scam_text = "\n⚠️ <b>Риски:</b>\n" + "\n".join(scam_reasons) + "\n"
-                else:
-                    scam_text = "\n✅ <b>Проверка на скам: чисто</b>\n"
+            tags_text = "\n".join(tags) + "\n"
 
-                msg = (
-                    f"🚀 <b>СИГНАЛ {VERSION}</b>\n"
-                    f"{early_tag}\n"
-                    f"🪙 <b>{name}</b>\n"
-                    f"🌐 Сеть: {chain}\n"
-                    f"⏰ Возраст: {age_str}\n"
-                    f"⭐ Скор: {score}/20\n"
-                    f"💧 Ликвидность: ${liq:,.0f}\n"
-                    f"📊 Объём 5м: ${vol_5m:,.0f}\n"
-                    f"📈 Рост 5м: {chg_5m:.1f}%\n"
-                    f"📈 Рост 1ч: {chg_h1:.1f}%\n"
-                    f"📈 Рост 24ч: {chg_24h:.1f}%\n"
-                    f"🟢 Покупки 5м: {buys_m5} / Продажи: {sells_m5}\n"
-                    f"💰 FDV: ${fdv:,.0f}"
-                    f"{scam_text}\n"
-                    f"🔗 <a href='{url}'>DexScreener</a>\n"
-                    f"📋 <code>{addr}</code>"
-                )
-                send_telegram(msg)
-                time.sleep(1)
+            if chain_low == "solana":
+                scam_text = f"\n🔍 <b>Проверь сам:</b> <a href='{rugcheck}'>RugCheck</a>\n"
+            elif scam_reasons:
+                scam_text = "\n⚠️ <b>Риски:</b>\n" + "\n".join(scam_reasons) + "\n"
+            else:
+                scam_text = "\n✅ <b>Проверка на скам: чисто</b>\n"
+
+            msg = (
+                f"🚀 <b>СИГНАЛ {VERSION}</b>\n"
+                f"{tags_text}\n"
+                f"🪙 <b>{name}</b>\n"
+                f"🌐 Сеть: {chain}\n"
+                f"⏰ Возраст: {age_str}\n"
+                f"⭐ Скор: {score}/20\n"
+                f"💧 Ликвидность: ${liq:,.0f}\n"
+                f"📊 Объём 5м: ${vol_5m:,.0f}\n"
+                f"💰 Средний размер покупки: ${avg_buy_size:,.0f}\n"
+                f"📈 Рост 5м: {chg_5m:.1f}%\n"
+                f"📈 Рост 1ч: {chg_h1:.1f}%\n"
+                f"📈 Рост 24ч: {chg_24h:.1f}%\n"
+                f"🟢 Покупки 5м: {buys_m5} / Продажи: {sells_m5}\n"
+                f"💰 FDV: ${fdv:,.0f}"
+                f"{scam_text}\n"
+                f"🔗 <a href='{url}'>DexScreener</a>\n"
+                f"📋 <code>{addr}</code>"
+            )
+            send_telegram(msg)
+            time.sleep(1)
 
         except Exception as e:
             log.info(f"Ошибка {addr}: {e}")
@@ -349,10 +348,10 @@ def main():
     log.info(f"ЗАПУЩЕН! {VERSION}")
     send_telegram(
         f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n"
-        f"🔥 Режим: РАННИЙ МЕГАПАМП (качественный)\n"
-        f"🌐 Solana / Base / BSC / ETH\n"
+        f"🔥 Режим: РАННИЙ МЕГАПАМП + новые сигналы\n"
+        f"🐋 Крупный покупатель\n"
+        f"💎 Чистый спрос\n"
         f"⏱ Интервал: {SCAN_INTERVAL // 60} мин\n"
-        f"⚡ Ранний мегапамп: до 22 мин\n"
         f"🛡 Антискам: GoPlus + RugCheck"
     )
     while True:
