@@ -2,20 +2,43 @@ import os
 import time
 import requests
 import logging
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timezone
 
 # ===== НАСТРОЙКИ =====
-# Поддерживает оба названия: TOKEN и TELEGRAM_TOKEN, CHAT_ID и TELEGRAM_CHAT_ID
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN", "") or os.environ.get("BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
 
-# Только Solana пока Base в бане
 NETWORKS = ["solana"]
 SCAN_INTERVAL = 600  # 10 минут
-VERSION = "v3.1-TEST-FIX"
+VERSION = "v3.2-KEEPALIVE"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 log = logging.getLogger("pump-hunter")
+
+# ===== ФЕЙКОВЫЙ ВЕБ-СЕРВЕР ДЛЯ RENDER =====
+# Render Web Service требует открытый порт, иначе убивает через 15 мин
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Bot is alive")
+    def log_message(self, format, *args):
+        return
+
+def start_keepalive():
+    port = int(os.environ.get("PORT", 10000))
+    try:
+        server = HTTPServer(("0.0.0.0", port), Handler)
+        log.info(f"Keepalive сервер на порту {port}")
+        server.serve_forever()
+    except Exception as e:
+        log.info(f"Keepalive ошибка: {e}")
+
+# Запускаем сервер в фоне, чтобы не мешал боту
+threading.Thread(target=start_keepalive, daemon=True).start()
 
 def send_telegram(text):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -127,7 +150,7 @@ def scan_once():
 def main():
     log.info(f"ЗАПУЩЕН! {VERSION} - Networks: {NETWORKS}")
     log.info(f"TOKEN: {'есть' if TELEGRAM_TOKEN else 'НЕТ'} | CHAT_ID: {'есть' if TELEGRAM_CHAT_ID else 'НЕТ'}")
-    send_telegram(f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n🌐 Сети: {', '.join(NETWORKS)}\n⏱ Интервал: {SCAN_INTERVAL//60} мин\n🧪 Режим: ТЕСТОВЫЙ ФИЛЬТР")
+    send_telegram(f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n🌐 Сети: {', '.join(NETWORKS)}\n⏱ Интервал: {SCAN_INTERVAL//60} мин\n🧪 Режим: ТЕСТОВЫЙ ФИЛЬТР + KEEPALIVE")
     while True:
         try:
             now = datetime.now(timezone.utc).strftime("%H:%M:%S")
