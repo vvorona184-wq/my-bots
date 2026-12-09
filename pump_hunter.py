@@ -9,15 +9,11 @@ from datetime import datetime, timezone
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN", "") or os.environ.get("BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
-
 SCAN_INTERVAL = 300
 VERSION = "v4.7.3"
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 log = logging.getLogger("pump-hunter")
-
 ALLOWED_CHAINS = {"solana", "base", "bsc", "ethereum", "arbitrum", "polygon"}
-
 SENT_FILE = "sent_tokens.json"
 
 def load_sent():
@@ -40,7 +36,6 @@ def save_sent():
 
 sent_tokens = load_sent()
 log.info(f"Загружено отправленных токенов из файла: {len(sent_tokens)}")
-
 tracked = {}
 stats = {"total": 0, "win": 0, "loss": 0, "draw": 0, "total_pnl": 0.0}
 _backtest_sent = False
@@ -112,184 +107,4 @@ def get_new_tokens_balanced():
         return []
 
 def get_pair_data(token_address):
-    url = f"https://api.dexscreener.com/latest/dex/tokens/{token_address}"
-    try:
-        r = requests.get(url, timeout=20)
-        if r.status_code != 200:
-            return None
-        pairs = r.json().get("pairs", [])
-        if not pairs:
-            return None
-        pairs = sorted(pairs, key=lambda x: float(x.get("liquidity", {}).get("usd") or 0), reverse=True)
-        return pairs[0]
-    except Exception as e:
-        return None
-
-CHAIN_IDS = {"base": "8453", "bsc": "56", "ethereum": "1", "arbitrum": "42161", "polygon": "137"}
-
-def check_scam(chain, addr):
-    if chain.lower() == "solana":
-        return False, [], f"https://rugcheck.xyz/tokens/{addr}"
-    cid = CHAIN_IDS.get(chain.lower())
-    if not cid:
-        return False, [], None
-    try:
-        url = f"https://api.gopluslabs.io/api/v1/token_security/{cid}?contract_addresses={addr}"
-        r = requests.get(url, timeout=10)
-        if r.status_code != 200:
-            return False, [], None
-        data = r.json().get("result", {}).get(addr.lower()) or r.json().get("result", {}).get(addr) or {}
-        if not data:
-            return False, [], None
-        reasons = []
-        dangerous = False
-        if data.get("is_honeypot") == "1":
-            reasons.append("🍯 HONEYPOT - НЕЛЬЗЯ ПРОДАТЬ!")
-            dangerous = True
-        if data.get("is_mintable") == "1":
-            reasons.append("⚠️ Может допечатать токены")
-        if data.get("is_proxy") == "1":
-            reasons.append("⚠️ Proxy-контракт")
-        if data.get("can_take_back_ownership") == "1":
-            reasons.append("⚠️ Создатель может вернуть права")
-        if data.get("is_open_source") == "0":
-            reasons.append("⚠️ Код закрыт")
-        return dangerous, reasons, None
-    except Exception:
-        return False, [], None
-
-def run_forward_test():
-    global _backtest_sent
-    if _backtest_sent:
-        return
-    _backtest_sent = True
-    try:
-        log.info("=== ФОРВАРД-ТЕСТ старт ===")
-        send_telegram(f"🧪 <b>ФОРВАРД-ТЕСТ {VERSION}</b>\nБеру 20 свежих токенов, запоминаю цену.\nЧерез 1 час честно напишу что стало.")
-        tokens = get_new_tokens_balanced()[:20]
-        test_track = {}
-        for t in tokens:
-            addr = t.get("tokenAddress", "")
-            if not addr:
-                continue
-            pair = get_pair_data(addr)
-            if not pair:
-                continue
-            try:
-                price = float(pair.get("priceUsd") or 0)
-                name = pair.get("baseToken", {}).get("symbol", "?")
-                test_track[addr] = {"name": name, "price": price}
-            except Exception:
-                continue
-            time.sleep(0.3)
-        log.info(f"Форвард-тест: запомнил {len(test_track)} токенов, жду 1ч")
-        time.sleep(3600)
-        wins = 0
-        total = 0
-        total_pnl = 0
-        for addr, info in test_track.items():
-            pair = get_pair_data(addr)
-            if not pair:
-                continue
-            try:
-                new_price = float(pair.get("priceUsd") or 0)
-                if info["price"] > 0 and new_price > 0:
-                    pnl = (new_price - info["price"]) / info["price"] * 100
-                    total += 1
-                    total_pnl += pnl
-                    if pnl > 10:
-                        wins += 1
-            except Exception:
-                continue
-            time.sleep(0.3)
-        winrate = (wins / total * 100) if total else 0
-        avg = (total_pnl / total) if total else 0
-        msg = f"🧪 <b>ФОРВАРД-ТЕСТ ИТОГ (1ч)</b>\nПроверено: {total} токенов\nВыросли >10%: {wins}\nВинрейт рынка: {winrate:.0f}%\nСредний PnL рынка: {avg:+.1f}%"
-        send_telegram(msg)
-        log.info(f"Форвард-тест итог: {total} / wins {wins} / {winrate:.0f}% / avg {avg:.1f}%")
-    except Exception as e:
-        log.info(f"Форвард-тест ошибка: {e}")
-
-def check_tracked():
-    if not tracked:
-        return
-    now = time.time()
-    for addr, info in list(tracked.items()):
-        if now - info["time"] < 3600:
-            continue
-        pair = get_pair_data(addr)
-        if not pair:
-            del tracked[addr]
-            continue
-        try:
-            new_price = float(pair.get("priceUsd") or 0)
-            old_price = info["price"]
-            if old_price > 0 and new_price > 0:
-                pnl = (new_price - old_price) / old_price * 100
-                emoji = "🟢" if pnl > 10 else "🔴" if pnl < -10 else "➖"
-                stats["total"] += 1
-                stats["total_pnl"] += pnl
-                if pnl > 10:
-                    stats["win"] += 1
-                elif pnl < -10:
-                    stats["loss"] += 1
-                else:
-                    stats["draw"] += 1
-                avg_pnl = stats["total_pnl"] / stats["total"] if stats["total"] else 0
-                winrate = stats["win"] / stats["total"] * 100 if stats["total"] else 0
-                msg = (
-                    f"📊 <b>ИТОГ СИГНАЛА (1ч)</b>\n\n"
-                    f"🪙 <b>{info['name']}</b>\n🌐 {info['chain']}\n"
-                    f"💵 Вход: ${old_price:.8f} -> Выход: ${new_price:.8f}\n"
-                    f"{emoji} Изменение: {pnl:+.1f}%\n"
-                    f"{'✅ Сработал!' if pnl > 10 else '❌ Не сработал' if pnl < -10 else '➖ Боковик'}\n\n"
-                    f"📈 <b>ОБЩАЯ СТАТА ФИЛЬТРА:</b>\n"
-                    f"Всего сигналов: {stats['total']}\n"
-                    f"Побед: {stats['win']} | Поражений: {stats['loss']}\n"
-                    f"Винрейт фильтра: {winrate:.0f}% (рынок: 26%)\n"
-                    f"Средний PnL фильтра: {avg_pnl:+.1f}% (рынок: +20.4%)"
-                )
-                send_telegram(msg)
-                log.info(f"TRACKED {info['name']} {pnl:+.1f}% | стата {stats}")
-        except Exception as e:
-            log.info(f"Tracked ошибка: {e}")
-        del tracked[addr]
-
-def scan_once():
-    tokens = get_new_tokens_balanced()
-    if not tokens:
-        return
-    log.info(f"Сканируем {len(tokens)} токенов")
-    for t in tokens:
-        addr = t.get("tokenAddress", "")
-        if not addr or already_sent(addr):
-            continue
-        pair = get_pair_data(addr)
-        if not pair:
-            continue
-        try:
-            name = f"{pair.get('baseToken', {}).get('symbol', '?')} / {pair.get('quoteToken', {}).get('symbol', '')}"
-            liq = float(pair.get("liquidity", {}).get("usd") or 0)
-            vol_5m = float(pair.get("volume", {}).get("m5") or 0)
-            chg_5m = float(pair.get("priceChange", {}).get("m5") or 0)
-            chg_h1 = float(pair.get("priceChange", {}).get("h1") or 0)
-            chg_24h = float(pair.get("priceChange", {}).get("h24") or 0)
-            price_usd = float(pair.get("priceUsd") or 0)
-            tx = pair.get("txns", {})
-            buys_m5 = int(tx.get("m5", {}).get("buys") or 0)
-            sells_m5 = int(tx.get("m5", {}).get("sells") or 0)
-            chain = pair.get("chainId", "?")
-            url = pair.get("url", "")
-            fdv = float(pair.get("fdv") or 0)
-            created = pair.get("pairCreatedAt") or 0
-            age_min = (int(time.time() * 1000) - created) // 60000 if created else 9999
-            if age_min > 10000:
-                age_str = "?"
-            elif age_min < 60:
-                age_str = f"{age_min} мин"
-            else:
-                age_str = f"{age_min // 60}ч {age_min % 60}мин"
-            chain_low = chain.lower()
-            if chain_low not in ALLOWED_CHAINS:
-                continue
-            # ===== v4.7.3: ФИЛЬТР ВЕРШИНЫ - не ловим памп который уже вырос >80% за час
+    url = f"https://api.dexscreener.com/latest
