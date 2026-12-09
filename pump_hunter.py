@@ -6,6 +6,7 @@ import logging
 import threading
 import requests
 import websockets
+import struct
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -16,11 +17,11 @@ try:
     from solana.rpc.async_api import AsyncClient
     from solana.rpc.commitment import Confirmed
     from solders.pubkey import Pubkey
-    from solders.signature import Signature
     SOLANA_LIBS = True
 except Exception:
     SOLANA_LIBS = False
 
+# ─── Переменные окружения ───────────────────────────────────────────────────
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN", "") or os.environ.get("BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
 
@@ -28,6 +29,11 @@ SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "")
 SOLANA_WSS_URL = os.environ.get("SOLANA_WSS_URL", "")
 ENABLE_PUMPFUN_WS = os.environ.get("ENABLE_PUMPFUN_WS", "true").lower() == "true" and bool(SOLANA_WSS_URL) and SOLANA_LIBS
 ENABLE_DEX_BOOSTS_WS = os.environ.get("ENABLE_DEX_BOOSTS_WS", "true").lower() == "true"
+
+ELFA_API_KEY = os.environ.get("ELFA_API_KEY", "")
+CRYPTOPANIC_TOKEN = os.environ.get("CRYPTOPANIC_TOKEN", "")
+ENABLE_ELFA_SOCIAL = os.environ.get("ENABLE_ELFA_SOCIAL", "true").lower() == "true" and bool(ELFA_API_KEY)
+ENABLE_CRYPTOPANIC_NEWS = os.environ.get("ENABLE_CRYPTOPANIC_NEWS", "true").lower() == "true" and bool(CRYPTOPANIC_TOKEN)
 
 SCAN_INTERVAL = 300
 VERSION = "v4.8.0-MEGA"
@@ -38,7 +44,7 @@ log = logging.getLogger("pump-hunter")
 ALLOWED_CHAINS = {"solana", "base", "bsc", "ethereum", "arbitrum", "polygon"}
 CHAIN_IDS = {"base": "8453", "bsc": "56", "ethereum": "1", "arbitrum": "42161", "polygon": "137"}
 
-# ─── Персистентность (из предыдущих патчей) ─────────────────────────────────
+# ─── Персистентность ────────────────────────────────────────────────────────
 DEDUP_WINDOW = 12 * 3600
 SENT_FILE = "sent_tokens.json"
 TRACKED_FILE = "tracked.json"
@@ -64,6 +70,7 @@ def save_sent():
         log.info(f"save_sent ошибка: {e}")
 
 sent_tokens = load_sent()
+log.info(f"Загружено отправленных токенов: {len(sent_tokens)}")
 
 def load_tracked():
     try:
@@ -76,6 +83,8 @@ def load_tracked():
         pass
     return {}
 
+tracked_lock = threading.Lock()
+
 def save_tracked():
     try:
         with tracked_lock:
@@ -86,7 +95,7 @@ def save_tracked():
         log.info(f"save_tracked ошибка: {e}")
 
 tracked = load_tracked()
-tracked_lock = threading.Lock()
+log.info(f"Загружено отслеживаемых токенов: {len(tracked)}")
 
 def load_stats():
     try:
@@ -131,7 +140,7 @@ def push_fast(addr, chain):
         if len(fast_queue) > 500:
             fast_queue.pop(0)
 
-# ─── HTTP Session ───────────────────────────────────────────────────────────
+# ─── HTTP Session и Keepalive ───────────────────────────────────────────────
 session = requests.Session()
 session.headers.update({"User-Agent": "pump-hunter/4.8.0"})
 
@@ -214,19 +223,15 @@ def get_pair_data(token_address):
     except Exception:
         return None
 
-# ─── Velocity bonding curve (Solana, on-chain) ─────────────────────────────
-# pump.fun bonding curve: virtual_token_reserves / virtual_sol_reserves / real_* / complete
-BONDING_CURVE_DISCRIMINATOR = bytes([23, 183, 248, 20, 75, 129, 63, 180])  # Anchor "account:BondingCurve"
+# ─── Velocity bonding curve (Solana) ───────────────────────────────────────
 PUMPFUN_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
-GRADUATION_SOL = 85.0  # ~85 SOL real reserves
+GRADUATION_SOL = 85.0
 
 async def _get_bonding_curve_state(mint: str) -> Optional[dict]:
-    """Читает bonding curve аккаунт, возвращает прогресс и velocity."""
     if not SOLANA_RPC_URL or not SOLANA_LIBS:
         return None
     try:
         async with AsyncClient(SOLANA_RPC_URL, commitment=Confirmed) as client:
-            # PDA bonding curve: seeds = [b"bonding-curve", mint_bytes]
             mint_pubkey = Pubkey.from_string(mint)
             pda, _ = Pubkey.find_program_address(
                 [b"bonding-curve", bytes(mint_pubkey)],
@@ -238,8 +243,6 @@ async def _get_bonding_curve_state(mint: str) -> Optional[dict]:
             data = resp.value.data
             if len(data) < 48:
                 return None
-            # Anchor: 8-байтовый discriminator, затем 5 × u64 + bool
-            import struct
             offset = 8
             virtual_token_reserves = struct.unpack_from("<Q", data, offset)[0]
             virtual_sol_reserves = struct.unpack_from("<Q", data, offset + 8)[0]
@@ -261,12 +264,10 @@ async def _get_bonding_curve_state(mint: str) -> Optional[dict]:
         log.info(f"Bonding curve ошибка {mint}: {e}")
         return None
 
-# Кэш предыдущих состояний для velocity: {mint: (progress, ts)}
 curve_cache = {}
 curve_cache_lock = threading.Lock()
 
 def get_velocity(mint: str) -> Optional[dict]:
-    """Возвращает velocity_pct_per_min и eta_min до graduation."""
     loop = asyncio.new_event_loop()
     try:
         asyncio.set_event_loop(loop)
@@ -280,7 +281,6 @@ def get_velocity(mint: str) -> Optional[dict]:
         prev = curve_cache.get(mint)
         curve_cache[mint] = (state["progress"], now)
         if len(curve_cache) > 2000:
-            # чистим старые
             for k in list(curve_cache.keys())[:500]:
                 curve_cache.pop(k, None)
     if not prev:
@@ -289,7 +289,7 @@ def get_velocity(mint: str) -> Optional[dict]:
     dt_min = (now - prev_ts) / 60.0
     if dt_min <= 0:
         return {"velocity_pct_per_min": None, "eta_min": None, "progress": state["progress"]}
-    velocity = (state["progress"] - prev_progress) / dt_min * 100  # % в минуту
+    velocity = (state["progress"] - prev_progress) / dt_min * 100
     remaining = 1.0 - state["progress"]
     eta = (remaining / (velocity / 100)) if velocity > 0.01 else None
     return {
@@ -299,16 +299,10 @@ def get_velocity(mint: str) -> Optional[dict]:
         "real_sol": round(state["real_sol"], 2),
     }
 
-# ─── RugCheck (Solana soft-block) ───────────────────────────────────────────
-RUGCHECK_BASE = "https://api.rugcheck.xyz/v1"
-
+# ─── RugCheck (Solana) ──────────────────────────────────────────────────────
 def check_rugcheck(mint: str) -> tuple[bool, list[str]]:
-    """
-    Возвращает (blocked, reasons).
-    blocked=True если authority активна или score очень плохой.
-    """
     try:
-        url = f"{RUGCHECK_BASE}/tokens/{mint}/report/summary"
+        url = f"https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary"
         r = session.get(url, timeout=10)
         if r.status_code != 200:
             return False, []
@@ -317,7 +311,6 @@ def check_rugcheck(mint: str) -> tuple[bool, list[str]]:
         risks = data.get("risks") or []
         reasons = []
         blocked = False
-        # RugCheck: чем выше score, тем рискованнее (0-100)
         if score >= 70:
             reasons.append(f"🚨 RugCheck score {score}/100")
             blocked = True
@@ -333,7 +326,7 @@ def check_rugcheck(mint: str) -> tuple[bool, list[str]]:
     except Exception:
         return False, []
 
-# ─── GoPlus (EVM) батчами + LP locked ─────────────────────────────────────
+# ─── GoPlus (EVM) ───────────────────────────────────────────────────────────
 def check_scam_batch(chain, addresses, batch_size=10):
     results = {}
     if not addresses:
@@ -370,14 +363,13 @@ def check_scam_batch(chain, addresses, batch_size=10):
                     reasons.append("🍯 HONEYPOT")
                     dangerous = True
                 if data.get("is_mintable") == "1":
-                    reasons.append("⚠️ Mintable (могут допечатать)")
+                    reasons.append("⚠️ Mintable")
                 if data.get("is_proxy") == "1":
                     reasons.append("⚠️ Proxy-контракт")
                 if data.get("can_take_back_ownership") == "1":
                     reasons.append("⚠️ Возврат ownership")
                 if data.get("is_open_source") == "0":
                     reasons.append("⚠️ Код закрыт")
-                # LP locked
                 lp_holders = data.get("lp_holders") or []
                 if isinstance(lp_holders, list) and lp_holders:
                     locked = any(h.get("is_locked") == "1" for h in lp_holders if isinstance(h, dict))
@@ -391,41 +383,119 @@ def check_scam_batch(chain, addresses, batch_size=10):
         time.sleep(0.2)
     return results
 
-# ─── WebSocket: DexScreener boosts ─────────────────────────────────────────
+# ─── Социальный/новостной слой ──────────────────────────────────────────────
+social_cache = {}
+social_cache_lock = threading.Lock()
+SOCIAL_CACHE_TTL = 900
+
+def get_social_links(pair: dict) -> dict:
+    result = {"twitter": None, "telegram": None, "website": None}
+    info = pair.get("info") or {}
+    socials = info.get("socials") or []
+    for s in socials:
+        if not isinstance(s, dict):
+            continue
+        platform = (s.get("platform") or "").lower()
+        url = s.get("url") or s.get("handle") or ""
+        if not url:
+            continue
+        if "twitter" in platform or "x.com" in url:
+            result["twitter"] = url
+        elif "telegram" in platform or "t.me" in url:
+            result["telegram"] = url
+        elif "website" in platform or "web" in platform:
+            result["website"] = url
+    websites = info.get("websites") or []
+    if not result["website"] and websites:
+        result["website"] = websites[0].get("url") if isinstance(websites[0], dict) else None
+    return result
+
+def get_elfa_mentions(symbol: str) -> Optional[dict]:
+    if not ENABLE_ELFA_SOCIAL:
+        return None
+    key = symbol.upper()
+    now = time.time()
+    with social_cache_lock:
+        cached = social_cache.get(key)
+        if cached and now - cached["ts"] < SOCIAL_CACHE_TTL:
+            return cached.get("elfa")
+    try:
+        url = "https://api.elfa.ai/v2/mentions"
+        headers = {"Authorization": f"Bearer {ELFA_API_KEY}"}
+        params = {"keywords": symbol, "timeWindow": "1h", "limit": 50}
+        r = session.get(url, headers=headers, params=params, timeout=10)
+        if r.status_code != 200:
+            result = None
+        else:
+            data = r.json()
+            mentions = data.get("total") or len(data.get("mentions", []))
+            velocity = data.get("velocity_pct")
+            result = {"mentions": int(mentions), "velocity_pct": velocity}
+    except Exception:
+        result = None
+    with social_cache_lock:
+        entry = social_cache.setdefault(key, {"ts": now})
+        entry["elfa"] = result
+        entry["ts"] = now
+    return result
+
+def get_cryptopanic_news(symbol: str) -> Optional[dict]:
+    if not ENABLE_CRYPTOPANIC_NEWS:
+        return None
+    key = symbol.upper()
+    now = time.time()
+    with social_cache_lock:
+        cached = social_cache.get(key)
+        if cached and now - cached["ts"] < SOCIAL_CACHE_TTL:
+            return cached.get("news")
+    try:
+        url = "https://cryptopanic.com/api/v1/posts/"
+        params = {"auth_token": CRYPTOPANIC_TOKEN, "currencies": symbol, "filter": "hot", "public": "true"}
+        r = session.get(url, params=params, timeout=10)
+        if r.status_code != 200:
+            result = None
+        else:
+            data = r.json()
+            posts = data.get("results") or []
+            positive = sum(1 for p in posts if p.get("votes", {}).get("positive", 0) > p.get("votes", {}).get("negative", 0))
+            negative = sum(1 for p in posts if p.get("votes", {}).get("negative", 0) > p.get("votes", {}).get("positive", 0))
+            result = {"count": len(posts), "positive": positive, "negative": negative}
+    except Exception:
+        result = None
+    with social_cache_lock:
+        entry = social_cache.setdefault(key, {"ts": now})
+        entry["news"] = result
+        entry["ts"] = now
+    return result
+
+# ─── WebSockets ─────────────────────────────────────────────────────────────
 async def dex_boosts_ws():
     if not ENABLE_DEX_BOOSTS_WS:
         return
-    url = "wss://api.dexscreener.com"
     while True:
         try:
-            async with websockets.connect(url, ping_interval=30) as ws:
+            async with websockets.connect("wss://api.dexscreener.com", ping_interval=30) as ws:
                 log.info("DEX boosts WebSocket подключён")
-                # Подписываемся на последние boosts
                 await ws.send(json.dumps({"method": "subscribe", "params": ["/token-boosts/latest/v1"]}))
                 while True:
                     msg = await asyncio.wait_for(ws.recv(), timeout=60)
-                    try:
-                        payload = json.loads(msg)
-                        data = payload.get("data") or payload.get("payload") or []
-                        if isinstance(data, dict):
-                            data = [data]
-                        for item in data:
-                            if isinstance(item, dict):
-                                addr = item.get("tokenAddress")
-                                chain = (item.get("chainId") or "").lower()
-                                if addr and chain in ALLOWED_CHAINS:
-                                    push_fast(addr, chain)
-                                    log.info(f"BOOST fast_queue: {addr[:8]}… [{chain}]")
-                    except Exception:
-                        continue
+                    payload = json.loads(msg)
+                    data = payload.get("data") or payload.get("payload") or []
+                    if isinstance(data, dict):
+                        data = [data]
+                    for item in data:
+                        if isinstance(item, dict):
+                            addr = item.get("tokenAddress")
+                            chain = (item.get("chainId") or "").lower()
+                            if addr and chain in ALLOWED_CHAINS:
+                                push_fast(addr, chain)
         except Exception as e:
-            log.info(f"DEX boosts WS ошибка: {e} — реконнект через 30с")
+            log.info(f"DEX boosts WS ошибка: {e}")
             await asyncio.sleep(30)
 
 def run_dex_boosts_ws():
     asyncio.run(dex_boosts_ws())
 
-# ─── WebSocket: pump.fun (logsSubscribe) ───────────────────────────────────
 async def pumpfun_ws():
     if not ENABLE_PUMPFUN_WS:
         return
@@ -433,78 +503,15 @@ async def pumpfun_ws():
         try:
             async with websockets.connect(SOLANA_WSS_URL, ping_interval=30) as ws:
                 log.info("pump.fun WebSocket подключён")
-                sub = {
-                    "jsonrpc": "2.0", "id": 1, "method": "logsSubscribe",
-                    "params": [{"mentions": [PUMPFUN_PROGRAM_ID]}, {"commitment": "confirmed"}]
-                }
+                sub = {"jsonrpc": "2.0", "id": 1, "method": "logsSubscribe", "params": [{"mentions": [PUMPFUN_PROGRAM_ID]}, {"commitment": "confirmed"}]}
                 await ws.send(json.dumps(sub))
                 while True:
                     msg = await asyncio.wait_for(ws.recv(), timeout=60)
-                    try:
-                        data = json.loads(msg)
-                        params = data.get("params", {})
-                        result = params.get("result", {})
-                        value = result.get("value", {})
-                        logs = value.get("logs", [])
-                        # Ищем создание mint в логах
-                        for line in logs:
-                            if "Instruction: Create" in line or "Program log: Instruction: Create" in line:
-                                # Извлекаем mint из accounts (упрощённо: ищем base58-адрес)
-                                # Полный парсинг требует base58 + проверки; здесь — сигнал «новый токен»
-                                log.info("pump.fun: новый токен (Create) — ждём DexScreener")
-                                break
-                    except Exception:
-                        continue
+                    data = json.loads(msg)
+                    logs = data.get("params", {}).get("result", {}).get("value", {}).get("logs", [])
+                    for line in logs:
+                        if "Instruction: Create" in line:
+                            log.info("pump.fun: новый токен (Create) — ждём DexScreener")
+                            break
         except Exception as e:
-            log.info(f"pump.fun WS ошибка: {e} — реконнект через 30с")
-            await asyncio.sleep(30)
-
-def run_pumpfun_ws():
-    asyncio.run(pumpfun_ws())
-
-# ─── check_tracked (из предыдущего патча, с локом) ──────────────────────────
-def check_tracked():
-    if not tracked:
-        return
-    now = time.time()
-    changed = False
-    stats_changed = False
-    for addr, info in list(tracked.items()):
-        if now - info["time"] < 3600:
-            continue
-        pair = get_pair_data(addr)
-        if not pair:
-            if now - info["time"] > 4 * 3600:
-                with tracked_lock:
-                    if addr in tracked:
-                        del tracked[addr]
-                changed = True
-            continue
-        try:
-            new_price = float(pair.get("priceUsd") or 0)
-            old_price = info["price"]
-            if old_price > 0 and new_price > 0:
-                pnl = (new_price - old_price) / old_price * 100
-                emoji = "🟢" if pnl > 10 else "🔴" if pnl < -10 else "➖"
-                stats["total"] += 1
-                stats["total_pnl"] += pnl
-                if pnl > 10:
-                    stats["win"] += 1
-                elif pnl < -10:
-                    stats["loss"] += 1
-                else:
-                    stats["draw"] += 1
-                stats_changed = True
-                avg_pnl = stats["total_pnl"] / stats["total"] if stats["total"] else 0
-                winrate = stats["win"] / stats["total"] * 100 if stats["total"] else 0
-                msg = (
-    f"📊 <b>ИТОГ СИГНАЛА (1ч)</b>\n\n"
-    f"🪙 <b>{info['name']}</b>\n🌐 {info['chain']}\n"
-    f"{emoji} Изменение: {pnl:+.1f}%\n"
-    f"{'✅ Сработал!' if pnl > 10 else '❌ Не сработал' if pnl < -10 else '➖ Боковик'}\n\n"
-    f"📈 <b>ОБЩАЯ СТАТА ФИЛЬТРА:</b>\n"
-    f"Всего сигналов: {stats['total']}\n"
-    f"Побед: {stats['win']} | Поражений: {stats['loss']}\n"
-    f"Винрейт фильтра: {winrate:.0f}% (рынок: 26%)\n"
-    f"Средний PnL фильтра: {avg_pnl:+.1f}% (рынок: +20.4%)"
-        )
+            log.info(f"pump.fun WS ошибка:
