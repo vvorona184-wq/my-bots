@@ -9,10 +9,8 @@ import websockets
 import struct
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Optional
 
-# ─── Solana / SPL ───────────────────────────────────────────────────────────
 try:
     from solana.rpc.async_api import AsyncClient
     from solana.rpc.commitment import Confirmed
@@ -21,7 +19,6 @@ try:
 except Exception:
     SOLANA_LIBS = False
 
-# ─── Переменные окружения ───────────────────────────────────────────────────
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN", "") or os.environ.get("BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
 
@@ -44,7 +41,6 @@ log = logging.getLogger("pump-hunter")
 ALLOWED_CHAINS = {"solana", "base", "bsc", "ethereum", "arbitrum", "polygon"}
 CHAIN_IDS = {"base": "8453", "bsc": "56", "ethereum": "1", "arbitrum": "42161", "polygon": "137"}
 
-# ─── Персистентность ────────────────────────────────────────────────────────
 DEDUP_WINDOW = 12 * 3600
 SENT_FILE = "sent_tokens.json"
 TRACKED_FILE = "tracked.json"
@@ -126,7 +122,6 @@ def mark_sent(addr):
             del sent_tokens[k]
     save_sent()
 
-# ─── Очередь быстрого реагирования (WebSocket) ─────────────────────────────
 fast_queue = []
 fast_queue_lock = threading.Lock()
 
@@ -140,7 +135,6 @@ def push_fast(addr, chain):
         if len(fast_queue) > 500:
             fast_queue.pop(0)
 
-# ─── HTTP Session и Keepalive ───────────────────────────────────────────────
 session = requests.Session()
 session.headers.update({"User-Agent": "pump-hunter/4.8.0"})
 
@@ -163,7 +157,6 @@ def start_keepalive():
 
 threading.Thread(target=start_keepalive, daemon=True).start()
 
-# ─── Telegram ───────────────────────────────────────────────────────────────
 def send_telegram(text):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         return False
@@ -183,7 +176,6 @@ def send_telegram(text):
         log.info("TELEGRAM EXCEPTION: %s", e)
         return False
 
-# ─── DexScreener ────────────────────────────────────────────────────────────
 def get_new_tokens_balanced():
     url = "https://api.dexscreener.com/token-profiles/latest/v1"
     try:
@@ -223,7 +215,6 @@ def get_pair_data(token_address):
     except Exception:
         return None
 
-# ─── Velocity bonding curve (Solana) ───────────────────────────────────────
 PUMPFUN_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 GRADUATION_SOL = 85.0
 
@@ -299,7 +290,6 @@ def get_velocity(mint: str) -> Optional[dict]:
         "real_sol": round(state["real_sol"], 2),
     }
 
-# ─── RugCheck (Solana) ──────────────────────────────────────────────────────
 def check_rugcheck(mint: str) -> tuple:
     try:
         url = "https://api.rugcheck.xyz/v1/tokens/{}/report/summary".format(mint)
@@ -326,7 +316,6 @@ def check_rugcheck(mint: str) -> tuple:
     except Exception:
         return False, []
 
-# ─── GoPlus (EVM) ───────────────────────────────────────────────────────────
 def check_scam_batch(chain, addresses, batch_size=10):
     results = {}
     if not addresses:
@@ -383,7 +372,6 @@ def check_scam_batch(chain, addresses, batch_size=10):
         time.sleep(0.2)
     return results
 
-# ─── Социальный/новостной слой ──────────────────────────────────────────────
 social_cache = {}
 social_cache_lock = threading.Lock()
 SOCIAL_CACHE_TTL = 900
@@ -468,7 +456,6 @@ def get_cryptopanic_news(symbol: str) -> Optional[dict]:
         entry["ts"] = now
     return result
 
-# ─── WebSockets ─────────────────────────────────────────────────────────────
 async def dex_boosts_ws():
     if not ENABLE_DEX_BOOSTS_WS:
         return
@@ -513,4 +500,32 @@ async def pumpfun_ws():
                         if "Instruction: Create" in line:
                             log.info("pump.fun: новый токен (Create) — ждём DexScreener")
                             break
-        
+        except Exception as e:
+            log.info("pump.fun WS ошибка: %s", e)
+            await asyncio.sleep(30)
+
+def run_pumpfun_ws():
+    asyncio.run(pumpfun_ws())
+
+def run_forward_test():
+    if os.path.exists(BACKTEST_FILE):
+        return
+    try:
+        with open(BACKTEST_FILE, "w") as f:
+            json.dump({"ts": time.time()}, f)
+    except Exception:
+        pass
+    try:
+        log.info("=== ФОРВАРД-ТЕСТ старт ===")
+        send_telegram("🧪 <b>ФОРВАРД-ТЕСТ {}</b>\nБеру 20 свежих токенов, запоминаю цену.\nЧерез 1 час честно напишу что стало.".format(VERSION))
+        tokens = get_new_tokens_balanced()[:20]
+        test_track = {}
+        for t in tokens:
+            addr = t.get("tokenAddress", "")
+            if not addr: continue
+            pair = get_pair_data(addr)
+            if not pair: continue
+            try:
+                price = float(pair.get("priceUsd") or 0)
+                name = pair.get("baseToken", {}).get("symbol", "?")
+       
