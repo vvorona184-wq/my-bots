@@ -8,9 +8,8 @@ from datetime import datetime, timezone
 VERSION = "v4.7.5"
 SCAN_INTERVAL = 60
 
-# Токен понимаем под любым именем: TOKEN / BOT_TOKEN / TELEGRAM_TOKEN
-BOT_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN", "") or os.environ.get("BOT_TOKEN", "")
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
+TOKEN = os.getenv("TOKEN", "")
+CHAT_ID = os.getenv("CHAT_ID", "")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("bot")
@@ -19,16 +18,15 @@ sent_signals = set()
 tracked = {}
 
 filter_stats = {"total": 0, "wins": 0, "losses": 0, "pnl_sum": 0.0}
-
 MARKET_WINRATE = 7
 MARKET_PNL = -17.0
 
 def send_telegram(text):
-    if not BOT_TOKEN or not CHAT_ID:
+    if not TOKEN or not CHAT_ID:
         log.info("Нет BOT TOKEN / CHAT ID")
         return
     try:
-        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
         data = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
         requests.post(url, data=data, timeout=15)
     except Exception as e:
@@ -60,7 +58,6 @@ def scan_once():
                     pairs.extend(j["pairs"])
             except Exception as e:
                 log.info("Ошибка запроса %s: %s", u, e)
-
         seen = set()
         uniq_pairs = []
         for p in pairs:
@@ -69,7 +66,6 @@ def scan_once():
                 continue
             seen.add(addr_tmp)
             uniq_pairs.append(p)
-
         for pair in uniq_pairs:
             try:
                 addr = pair.get("pairAddress", "")
@@ -77,44 +73,34 @@ def scan_once():
                     continue
                 if addr in sent_signals:
                     continue
-
                 chain = pair.get("chainId", "")
                 chain_low = chain.lower()
                 base = pair.get("baseToken", {})
                 name = base.get("name", "?") + " / " + base.get("symbol", "?")
                 token_addr = base.get("address", addr)
-
                 price_usd = float(pair.get("priceUsd", 0) or 0)
                 if price_usd <= 0:
                     continue
-
                 liq = float((pair.get("liquidity") or {}).get("usd", 0) or 0)
                 fdv = float(pair.get("fdv", 0) or 0)
                 if fdv <= 0:
                     fdv = float(pair.get("marketCap", 0) or 0)
-
                 m5 = pair.get("m5", {})
                 h1 = pair.get("h1", {})
                 h24 = pair.get("h24", {})
-
                 vol_5m = float(m5.get("volume", 0) or 0)
                 chg_5m = float(m5.get("priceChangePercentage", 0) or 0)
                 chg_h1 = float(h1.get("priceChangePercentage", 0) or 0)
                 chg_24h = float(h24.get("priceChangePercentage", 0) or 0)
-
                 buys_m5 = int(m5.get("buys", 0) or 0)
                 sells_m5 = int(m5.get("sells", 0) or 0)
                 total_trades = buys_m5 + sells_m5
-
                 age_min = get_age_minutes(pair)
                 if age_min > 90:
                     continue
-
                 age_str = f"{int(age_min)} мин"
-
                 score = 0
                 tags = []
-
                 if chg_5m > 5:
                     score += 4
                     tags.append("🔥 Памп 5м")
@@ -130,44 +116,27 @@ def scan_once():
                 if vol_5m > 2000:
                     score += 4
                     tags.append("📊 Объем ок")
-
                 tags_text = " ".join(tags) if tags else "⚡ Новый сигнал"
-
                 if score < 12:
                     continue
-
                 if total_trades > 0:
                     avg_buy_size = vol_5m / total_trades
                 else:
                     avg_buy_size = 0
-
-                # 🚫 Анти-накрутка: сделок 5м > 250 - скип
                 if total_trades > 250:
                     continue
-
-                # 🚫 Анти-спам: чек < $50 + сделок > 200 - скип
                 if avg_buy_size < 50 and total_trades > 200:
                     continue
-
-                # 🚫 Не ловим падающий нож: рост 1ч < 0 - скип
                 if chg_h1 < 0:
                     continue
-
-                # 🚫 v4.7.5 Анти-раг: FDV слишком мелкий
                 if fdv < 30000:
                     continue
-
-                # 🚫 v4.7.5 Анти-раг: ликвидность больше FDV
                 if liq > fdv:
                     continue
-
-                # 🚫 v4.7.5 Фильтр вершины: рост 1ч > 30% - пропускаем
                 if chg_h1 > 30:
                     continue
-
                 scam_reasons = []
                 rugcheck = ""
-
                 if chain_low == "solana":
                     rugcheck = f"https://rugcheck.xyz/tokens/{token_addr}"
                 else:
@@ -175,7 +144,6 @@ def scan_once():
                         scam_reasons.append("⚠️ Низкая ликвидность")
                     if fdv > 0 and liq / fdv < 0.05:
                         scam_reasons.append("⚠️ Ликвидность < 5% от FDV")
-
                 if chain_low == "solana":
                     scam_text = "\n🔍 <b>Проверь сам:</b> "
                     scam_text += "<a href='" + rugcheck + "'>RugCheck</a>\n"
@@ -184,9 +152,7 @@ def scan_once():
                     scam_text += "\n".join(scam_reasons) + "\n"
                 else:
                     scam_text = "\n✅ <b>Проверка на скам: чисто</b>\n"
-
                 url = pair.get("url", "https://dexscreener.com/")
-
                 msg = "🚀 <b>СИГНАЛ " + VERSION + "</b>\n"
                 msg += tags_text + "\n"
                 msg += "🪙 <b>" + name + "</b>\n"
@@ -206,10 +172,8 @@ def scan_once():
                 msg += scam_text + "\n"
                 msg += "🔗 <a href='" + url + "'>DexScreener</a>\n"
                 msg += "📋 <code>" + token_addr + "</code>"
-
                 send_telegram(msg)
                 sent_signals.add(addr)
-
                 tracked[addr] = {
                     "name": name,
                     "entry": price_usd,
@@ -248,20 +212,16 @@ def check_tracked():
                     continue
                 pnl = (exit_price - entry) / entry * 100
                 is_win = pnl > 10
-
                 filter_stats["total"] += 1
                 filter_stats["pnl_sum"] += pnl
                 if is_win:
                     filter_stats["wins"] += 1
                 else:
                     filter_stats["losses"] += 1
-
                 avg_pnl = filter_stats["pnl_sum"] / filter_stats["total"] if filter_stats["total"] > 0 else 0
                 winrate = filter_stats["wins"] / filter_stats["total"] * 100 if filter_stats["total"] > 0 else 0
-
                 emoji = "✅" if is_win else "❌"
                 status = "ПОБЕДА" if is_win else "ПОРАЖЕНИЕ"
-
                 msg = f"{emoji} <b>ИТОГ СИГНАЛА {VERSION}</b>\n"
                 msg += f"🪙 <b>{info['name']}</b>\n"
                 msg += f"📊 Результат: {status}\n"
