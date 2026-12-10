@@ -242,38 +242,6 @@ def check_tracked():
     except Exception as e:
         log.info("Ошибка check_tracked общая: %s", e)
 
-def run_forward_test():
-    try:
-        send_telegram(f"🧪 <b>ФОРВАРД-ТЕСТ {VERSION}</b>\n⏳ Проверяю рынок за 1 час...")
-        time.sleep(3600)
-        try:
-            r = requests.get("https://api.dexscreener.com/latest/dex/tokens/boosted", timeout=15)
-            j = r.json()
-            pairs = j.get("pairs", [])[:20]
-            total = len(pairs)
-            wins = 0
-            pnl_sum = 0
-            for p in pairs:
-                try:
-                    h1 = float((p.get("h1", {}) or {}).get("priceChangePercentage", 0) or 0)
-                    pnl_sum += h1
-                    if h1 > 10:
-                        wins += 1
-                except:
-                    pass
-            winrate = wins / total * 100 if total > 0 else 0
-            avg = pnl_sum / total if total > 0 else 0
-            msg = f"🧪 <b>ФОРВАРД-ТЕСТ ИТОГ {VERSION}</b>\n"
-            msg += f"Проверено: {total} токенов\n"
-            msg += f"Выросли >10%: {wins}\n"
-            msg += f"Винрейт рынка: {winrate:.0f}%\n"
-            msg += f"Средний PnL рынка: {avg:.1f}%"
-            send_telegram(msg)
-        except Exception as e:
-            log.info("Ошибка форвард-теста: %s", e)
-    except Exception as e:
-        log.info("Ошибка run_forward_test: %s", e)
-
 def main():
     log.info("ЗАПУЩЕН! %s", VERSION)
     txt = "🤖 <b>ЗАПУЩЕН! " + VERSION + "</b>\n"
@@ -287,7 +255,6 @@ def main():
     txt += "🚫 Анти-раг: FDV < $30k - скип\n"
     txt += "🚫 Анти-раг: ликв > FDV - скип"
     send_telegram(txt)
-    threading.Thread(target=run_forward_test, daemon=True).start()
     while True:
         try:
             now = datetime.now(timezone.utc).strftime("%H:%M:%S")
