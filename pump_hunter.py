@@ -4,6 +4,7 @@ import threading
 import requests
 import logging
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 VERSION = "v4.7.5"
 SCAN_INTERVAL = 60
@@ -20,6 +21,24 @@ tracked = {}
 filter_stats = {"total": 0, "wins": 0, "losses": 0, "pnl_sum": 0.0}
 MARKET_WINRATE = 7
 MARKET_PNL = -17.0
+
+# --- АНТИ TIMEOUT ДЛЯ RENDER ---
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bot is alive")
+    def log_message(self, format, *args):
+        return
+
+def keep_alive():
+    port = int(os.getenv("PORT", 10000))
+    try:
+        server = HTTPServer(("0.0.0.0", port), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        log.info("Web server запущен на порту %s", port)
+    except Exception as e:
+        log.info("Ошибка web server: %s", e)
 
 def send_telegram(text):
     if not TOKEN or not CHAT_ID:
@@ -243,6 +262,7 @@ def check_tracked():
         log.info("Ошибка check_tracked общая: %s", e)
 
 def main():
+    keep_alive()
     log.info("ЗАПУЩЕН! %s", VERSION)
     txt = "🤖 <b>ЗАПУЩЕН! " + VERSION + "</b>\n"
     txt += "🔥 Возраст max 90 мин для всех\n"
