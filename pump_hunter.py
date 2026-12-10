@@ -18,7 +18,10 @@ if not TELEGRAM_CHAT_ID:
 if not TELEGRAM_CHAT_ID:
     TELEGRAM_CHAT_ID = os.environ.get("CHATID", "")
 SCAN_INTERVAL = 300
-VERSION = "v4.7.3"
+VERSION = "v4.7.4"
+# Реальные цифры рынка из форвард-теста v4.7.3, а не старые 26% / +20.4%
+MARKET_WINRATE = 7
+MARKET_PNL = -17.0
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(message)s"
@@ -323,8 +326,8 @@ def check_tracked():
                 msg += "Всего сигналов: " + str(stats["total"]) + "\n"
                 msg += "Побед: " + str(stats["win"])
                 msg += " | Поражений: " + str(stats["loss"]) + "\n"
-                msg += "Винрейт фильтра: %.0f%% (рынок: 26%%)\n" % winrate
-                msg += "Средний PnL фильтра: %+.1f%% (рынок: +20.4%%)" % avg_pnl
+                msg += "Винрейт фильтра: %.0f%% (рынок: %d%%)\n" % (winrate, MARKET_WINRATE)
+                msg += "Средний PnL фильтра: %+.1f%% (рынок: %+.1f%%)" % (avg_pnl, MARKET_PNL)
                 send_telegram(msg)
                 log.info("TRACKED %s %.1f%%", info["name"], pnl)
         except Exception as e:
@@ -377,7 +380,10 @@ def scan_once():
             chain_low = chain.lower()
             if chain_low not in ALLOWED_CHAINS:
                 continue
-            if chg_h1 > 80:
+            # === v4.7.4 ФИЛЬТР ВЕРШИНЫ / ПАДАЮЩЕГО НОЖА ===
+            if chg_h1 > 60:
+                continue
+            if chg_h1 < 0:
                 continue
             if age_min > 90:
                 continue
@@ -406,6 +412,14 @@ def scan_once():
                 avg_buy_size = vol_5m / buys_m5
             else:
                 avg_buy_size = 0
+            # === v4.7.4 АНТИ-НАКРУТКА - ЖЕСТКИЙ СКИП ДЛЯ ВСЕХ СЕТЕЙ ===
+            trades_5m = buys_m5 + sells_m5
+            if trades_5m > 250:
+                log.info("SKIP WASH %s trades=%s", name, trades_5m)
+                continue
+            if avg_buy_size < 50 and trades_5m > 200:
+                log.info("SKIP WASH-SPAM %s avg=%.0f trades=%s", name, avg_buy_size, trades_5m)
+                continue
             score = 0
             if liq >= early_min_liq:
                 score += 2
@@ -453,11 +467,7 @@ def scan_once():
                 score += 1
             if score > 20:
                 score = 20
-            is_wash = (
-                chain_low != "solana"
-                and buys_m5 > 200
-                and avg_buy_size < 100
-            )
+            is_wash = False
             is_early_mega = (
                 4 <= age_min <= 22
                 and liq >= early_min_liq
@@ -516,8 +526,6 @@ def scan_once():
                 tags.append("💎 <b>ЧИСТЫЙ СПРОС</b>")
             if is_whale:
                 tags.append("🐳 <b>КИТ ЗАШЕЛ! Средний чек $1000+</b>")
-            if is_wash:
-                tags.append("⚠️ <b>ПОДОЗРЕНИЕ НА НАКРУТКУ</b>")
             if not tags:
                 continue
             ok = False
@@ -535,7 +543,7 @@ def scan_once():
                 continue
             log.info("CHECK %s [%s] age=%s score=%s", name, chain, age_str, score)
             log.info("liq=%.0f vol5m=%.0f avg=%.0f", liq, vol_5m, avg_buy_size)
-            log.info("buys=%s/%s wash=%s", buys_m5, sells_m5, is_wash)
+            log.info("buys=%s/%s trades=%s wash=%s", buys_m5, sells_m5, trades_5m, is_wash)
             dangerous, scam_reasons, rugcheck = check_scam(chain, addr)
             if dangerous:
                 log.info("SKIP СКАМ %s", name)
@@ -587,9 +595,11 @@ def main():
     txt = "🤖 <b>ЗАПУЩЕН! " + VERSION + "</b>\n"
     txt += "🔥 Возраст max 90 мин для всех\n"
     txt += "🛡 Дубли не приходят после перезапуска\n"
-    txt += "⚠️ Накрутка только для Base/BSC/ETH (не Solana)\n"
+    txt += "🚫 Анти-накрутка: сделок 5м > 250 - скип (все сети)\n"
+    txt += "🚫 Анти-спам: чек < $50 + сделок > 200 - скип\n"
+    txt += "🚫 Не ловим падающий нож: рост 1ч < 0 - скип\n"
     txt += "✅ Цена входа/выхода в итогах\n"
-    txt += "🚫 Фильтр вершины: рост 1ч > 80% - пропускаем"
+    txt += "🚫 Фильтр вершины: рост 1ч > 60% - пропускаем"
     send_telegram(txt)
     threading.Thread(target=run_forward_test, daemon=True).start()
     while True:
@@ -604,3 +614,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+                
