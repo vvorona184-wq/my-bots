@@ -388,3 +388,219 @@ def scan_once():
                 normal_min_liq = 12000
                 normal_min_vol = 2500
                 normal_min_buys = 12
+            elif chain_low == "base" or chain_low == "bsc":
+                early_min_liq = 6000
+                early_min_vol = 900
+                early_min_buys = 12
+                normal_min_liq = 10000
+                normal_min_vol = 1500
+                normal_min_buys = 10
+            else:
+                early_min_liq = 8000
+                early_min_vol = 1000
+                early_min_buys = 12
+                normal_min_liq = 12000
+                normal_min_vol = 1800
+                normal_min_buys = 10
+            if buys_m5 > 0:
+                avg_buy_size = vol_5m / buys_m5
+            else:
+                avg_buy_size = 0
+            score = 0
+            if liq >= early_min_liq:
+                score += 2
+            if liq >= 25000:
+                score += 1
+            if liq >= 60000:
+                score += 1
+            if vol_5m >= early_min_vol:
+                score += 2
+            if vol_5m >= 5000:
+                score += 1
+            if vol_5m >= 15000:
+                score += 1
+            if buys_m5 >= early_min_buys:
+                score += 2
+            if buys_m5 >= 25:
+                score += 1
+            if buys_m5 >= 40:
+                score += 1
+            if sells_m5 == 0 and buys_m5 >= 8:
+                score += 3
+            elif buys_m5 > sells_m5 * 2.5:
+                score += 3
+            elif buys_m5 > sells_m5 * 1.8:
+                score += 2
+            elif buys_m5 > sells_m5 * 1.3:
+                score += 1
+            if 6 <= chg_5m <= 40:
+                score += 3
+            elif 3 <= chg_5m <= 55:
+                score += 1
+            if chg_h1 > 8:
+                score += 1
+            if chg_h1 > 25:
+                score += 1
+            if 4 <= age_min <= 12:
+                score += 4
+            elif 13 <= age_min <= 22:
+                score += 3
+            elif 23 <= age_min <= 40:
+                score += 1
+            if 0 < fdv < 800000:
+                score += 1
+            if 0 < fdv < 400000:
+                score += 1
+            if score > 20:
+                score = 20
+            is_wash = (
+                chain_low != "solana"
+                and buys_m5 > 200
+                and avg_buy_size < 100
+            )
+            is_early_mega = (
+                4 <= age_min <= 22
+                and liq >= early_min_liq
+                and vol_5m >= early_min_vol
+                and buys_m5 >= early_min_buys
+                and buys_m5 > sells_m5 * 1.8
+                and 6 <= chg_5m <= 40
+                and fdv < 1500000
+                and score >= 11
+            )
+            is_strong_pump = (
+                age_min <= 90
+                and liq >= normal_min_liq
+                and vol_5m >= normal_min_vol
+                and buys_m5 >= normal_min_buys
+                and buys_m5 > sells_m5 * 1.3
+                and 4 <= chg_5m <= 65
+                and chg_h1 > 0
+                and fdv < 4000000
+                and score >= 9
+            )
+            is_big_buyer = (
+                age_min <= 90
+                and liq >= 5000
+                and vol_5m >= 2000
+                and buys_m5 >= 6
+                and avg_buy_size >= 180
+                and buys_m5 > sells_m5 * 1.3
+                and chg_5m > 0
+            )
+            is_clean_demand = (
+                age_min <= 90
+                and liq >= 5000
+                and vol_5m >= 1500
+                and buys_m5 >= 10
+                and sells_m5 <= max(2, buys_m5 * 0.25)
+                and chg_5m >= 3
+            )
+            is_whale = (
+                age_min <= 60
+                and liq >= 10000
+                and vol_5m >= 3000
+                and buys_m5 >= 5
+                and avg_buy_size >= 1000
+                and buys_m5 > sells_m5 * 1.3
+                and chg_5m > 0
+            )
+            tags = []
+            if is_early_mega:
+                tags.append("⚡⚡ <b>РАННИЙ МЕГАПАМП</b>")
+            elif is_strong_pump:
+                tags.append("🔥 <b>СИЛЬНЫЙ ПАМП</b>")
+            if is_big_buyer:
+                tags.append("🐋 <b>КРУПНЫЙ ПОКУПАТЕЛЬ</b>")
+            if is_clean_demand:
+                tags.append("💎 <b>ЧИСТЫЙ СПРОС</b>")
+            if is_whale:
+                tags.append("🐳 <b>КИТ ЗАШЕЛ! Средний чек $1000+</b>")
+            if is_wash:
+                tags.append("⚠️ <b>ПОДОЗРЕНИЕ НА НАКРУТКУ</b>")
+            if not tags:
+                continue
+            ok = False
+            if is_early_mega:
+                ok = True
+            if is_strong_pump:
+                ok = True
+            if is_whale:
+                ok = True
+            if is_big_buyer and is_clean_demand:
+                ok = True
+            if score >= 10:
+                ok = True
+            if not ok:
+                continue
+            log.info("CHECK %s [%s] age=%s score=%s", name, chain, age_str, score)
+            log.info("liq=%.0f vol5m=%.0f avg=%.0f", liq, vol_5m, avg_buy_size)
+            log.info("buys=%s/%s wash=%s", buys_m5, sells_m5, is_wash)
+            dangerous, scam_reasons, rugcheck = check_scam(chain, addr)
+            if dangerous:
+                log.info("SKIP СКАМ %s", name)
+                mark_sent(addr)
+                continue
+            mark_sent(addr)
+            tracked[addr] = {
+                "name": name,
+                "price": price_usd,
+                "time": time.time(),
+                "chain": chain
+            }
+            tags_text = "\n".join(tags) + "\n"
+            if chain_low == "solana":
+                scam_text = "\n🔍 <b>Проверь сам:</b> "
+                scam_text += "<a href='" + rugcheck + "'>RugCheck</a>\n"
+            elif scam_reasons:
+                scam_text = "\n⚠️ <b>Риски:</b>\n"
+                scam_text += "\n".join(scam_reasons) + "\n"
+            else:
+                scam_text = "\n✅ <b>Проверка на скам: чисто</b>\n"
+            msg = "🚀 <b>СИГНАЛ " + VERSION + "</b>\n"
+            msg += tags_text + "\n"
+            msg += "🪙 <b>" + name + "</b>\n"
+            msg += "🌐 Сеть: " + chain + "\n"
+            msg += "⏰ Возраст: " + age_str + "\n"
+            msg += "⭐ Скор: " + str(score) + "/20\n"
+            msg += "💵 Цена входа: $%.8f\n" % price_usd
+            msg += "💧 Ликвидность: $%.0f\n" % liq
+            msg += "📊 Объём 5м: $%.0f\n" % vol_5m
+            msg += "💰 Средний чек: $%.0f\n" % avg_buy_size
+            msg += "📈 Рост 5м: %.1f%%\n" % chg_5m
+            msg += "📈 Рост 1ч: %.1f%%\n" % chg_h1
+            msg += "📈 Рост 24ч: %.1f%%\n" % chg_24h
+            msg += "🟢 Покупки 5м: " + str(buys_m5)
+            msg += " / Продажи: " + str(sells_m5) + "\n"
+            msg += "💰 FDV: $%.0f" % fdv
+            msg += scam_text + "\n"
+            msg += "🔗 <a href='" + url + "'>DexScreener</a>\n"
+            msg += "📋 <code>" + addr + "</code>"
+            send_telegram(msg)
+            time.sleep(1)
+        except Exception as e:
+            log.info("Ошибка %s: %s", addr, e)
+        time.sleep(0.7)
+
+def main():
+    log.info("ЗАПУЩЕН! %s", VERSION)
+    txt = "🤖 <b>ЗАПУЩЕН! " + VERSION + "</b>\n"
+    txt += "🔥 Возраст max 90 мин для всех\n"
+    txt += "🛡 Дубли не приходят после перезапуска\n"
+    txt += "⚠️ Накрутка только для Base/BSC/ETH (не Solana)\n"
+    txt += "✅ Цена входа/выхода в итогах\n"
+    txt += "🚫 Фильтр вершины: рост 1ч > 80% - пропускаем"
+    send_telegram(txt)
+    threading.Thread(target=run_forward_test, daemon=True).start()
+    while True:
+        try:
+            now = datetime.now(timezone.utc).strftime("%H:%M:%S")
+            log.info("=== СКАН %s ===", now)
+            scan_once()
+            check_tracked()
+        except Exception as e:
+            log.info("Ошибка скана: %s", e)
+        time.sleep(SCAN_INTERVAL)
+
+if __name__ == "__main__":
+    main()
