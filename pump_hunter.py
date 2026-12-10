@@ -8,8 +8,9 @@ from datetime import datetime, timezone
 VERSION = "v4.7.5"
 SCAN_INTERVAL = 60
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-CHAT_ID = os.getenv("CHAT_ID", "")
+# Токен понимаем под любым именем: TOKEN / BOT_TOKEN / TELEGRAM_TOKEN
+BOT_TOKEN = os.environ.get("TELEGRAM_TOKEN", "") or os.environ.get("TOKEN", "") or os.environ.get("BOT_TOKEN", "")
+CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("CHAT_ID", "") or os.environ.get("CHATID", "")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("bot")
@@ -17,16 +18,14 @@ log = logging.getLogger("bot")
 sent_signals = set()
 tracked = {}
 
-# Для статистики фильтра
 filter_stats = {"total": 0, "wins": 0, "losses": 0, "pnl_sum": 0.0}
 
-# Для статистики рынка (форвард-тест)
 MARKET_WINRATE = 7
 MARKET_PNL = -17.0
 
 def send_telegram(text):
     if not BOT_TOKEN or not CHAT_ID:
-        log.info("Нет BOT_TOKEN / CHAT_ID")
+        log.info("Нет BOT TOKEN / CHAT ID")
         return
     try:
         url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -48,7 +47,6 @@ def get_age_minutes(pair):
 
 def scan_once():
     try:
-        # Берем топ новых пар с DexScreener
         urls = [
             "https://api.dexscreener.com/latest/dex/search?q=SOL",
             "https://api.dexscreener.com/latest/dex/tokens/boosted",
@@ -63,7 +61,6 @@ def scan_once():
             except Exception as e:
                 log.info("Ошибка запроса %s: %s", u, e)
 
-        # Убираем дубли по адресу
         seen = set()
         uniq_pairs = []
         for p in pairs:
@@ -115,7 +112,6 @@ def scan_once():
 
                 age_str = f"{int(age_min)} мин"
 
-                # Скор
                 score = 0
                 tags = []
 
@@ -140,13 +136,12 @@ def scan_once():
                 if score < 12:
                     continue
 
-                # Средний чек
                 if total_trades > 0:
                     avg_buy_size = vol_5m / total_trades
                 else:
                     avg_buy_size = 0
 
-                # 🚫 Анти-накрутка: сделок 5м > 250 - скип (все сети)
+                # 🚫 Анти-накрутка: сделок 5м > 250 - скип
                 if total_trades > 250:
                     continue
 
@@ -170,14 +165,12 @@ def scan_once():
                 if chg_h1 > 30:
                     continue
 
-                # Проверка на скам
                 scam_reasons = []
                 rugcheck = ""
 
                 if chain_low == "solana":
                     rugcheck = f"https://rugcheck.xyz/tokens/{token_addr}"
                 else:
-                    # EVM проверки
                     if liq < 10000:
                         scam_reasons.append("⚠️ Низкая ликвидность")
                     if fdv > 0 and liq / fdv < 0.05:
@@ -217,7 +210,6 @@ def scan_once():
                 send_telegram(msg)
                 sent_signals.add(addr)
 
-                # Добавляем в отслеживание на 1 час
                 tracked[addr] = {
                     "name": name,
                     "entry": price_usd,
@@ -237,7 +229,6 @@ def check_tracked():
         now = datetime.now(timezone.utc)
         to_remove = []
         for addr, info in list(tracked.items()):
-            # Проверяем через 1 час
             diff = (now - info["time"]).total_seconds()
             if diff < 3600:
                 continue
@@ -249,7 +240,6 @@ def check_tracked():
                 if not pairs:
                     to_remove.append(addr)
                     continue
-                # Берем пару с макс ликвидностью
                 pair = max(pairs, key=lambda x: float((x.get("liquidity") or {}).get("usd", 0) or 0))
                 exit_price = float(pair.get("priceUsd", 0) or 0)
                 entry = info["entry"]
