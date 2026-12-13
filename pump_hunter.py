@@ -11,21 +11,21 @@ from typing import Dict, List, Optional, Tuple
 from collections import deque
 
 # ====================== КОНФИГ ======================
-VERSION = "v4.9.2"
+VERSION = "v4.9.3"
 SCAN_INTERVAL = 280
 MAX_WORKERS = 7
 REQUEST_TIMEOUT = 18
 MAX_RETRIES = 3
 
 AGE_MAX_MIN = 90
-H1_MAX_PCT = 45
+H1_MAX_PCT = 50
 H1_MIN_PCT = 0
 
 MAX_TRADES_5M = 200
 MIN_AVG_BUY_SPAM = 50
 MAX_TRADES_SPAM = 160
 
-EARLY_AGE_MAX = 22
+EARLY_AGE_MAX = 25
 NORMAL_AGE_MAX = 90
 
 ALLOWED_CHAINS = {
@@ -407,7 +407,7 @@ def check_tracked():
     if to_delete:
         save_state()
 
-# ====================== АНАЛИЗ ТОКЕНА (v4.9.2 - усиленные киты) ======================
+# ====================== АНАЛИЗ ТОКЕНА (v4.9.3 - слегка ослаблен) ======================
 def analyze_token(t: dict) -> Optional[dict]:
     addr = t.get("tokenAddress")
     if not addr or already_sent(addr):
@@ -456,142 +456,142 @@ def analyze_token(t: dict) -> Optional[dict]:
 
         # Пороги по сетям
         if chain == "solana":
-            early_liq, early_vol, early_buys = 7000, 1200, 14
-            normal_liq, normal_vol, normal_buys = 12000, 2500, 12
+            early_liq, early_vol, early_buys = 6500, 1100, 13
+            normal_liq, normal_vol, normal_buys = 11000, 2200, 11
         elif chain in ("base", "bsc"):
-            early_liq, early_vol, early_buys = 6000, 950, 12
-            normal_liq, normal_vol, normal_buys = 10000, 1600, 10
+            early_liq, early_vol, early_buys = 5500, 900, 11
+            normal_liq, normal_vol, normal_buys = 9500, 1500, 9
         else:
-            early_liq, early_vol, early_buys = 7500, 1000, 11
-            normal_liq, normal_vol, normal_buys = 12000, 1800, 10
+            early_liq, early_vol, early_buys = 7000, 950, 10
+            normal_liq, normal_vol, normal_buys = 11000, 1700, 9
 
         # === Скоринг ===
         score = 0
 
         if liq >= early_liq: score += 2
         if liq >= 25000: score += 1
-        if liq >= 60000: score += 1
+        if liq >= 55000: score += 1
 
         if vol_5m >= early_vol: score += 2
-        if vol_5m >= 5000: score += 1
-        if vol_5m >= 15000: score += 1
+        if vol_5m >= 4500: score += 1
+        if vol_5m >= 12000: score += 1
 
         if buys_m5 >= early_buys: score += 2
-        if buys_m5 >= 25: score += 1
-        if buys_m5 >= 40: score += 1
+        if buys_m5 >= 22: score += 1
+        if buys_m5 >= 35: score += 1
 
         # Перевес покупок
-        if sells_m5 == 0 and buys_m5 >= 10:
+        if sells_m5 == 0 and buys_m5 >= 9:
             score += 4
-        elif buys_m5 > sells_m5 * 3.0:
+        elif buys_m5 > sells_m5 * 2.8:
             score += 3
-        elif buys_m5 > sells_m5 * 2.2:
+        elif buys_m5 > sells_m5 * 2.0:
             score += 2
-        elif buys_m5 > sells_m5 * 1.6:
+        elif buys_m5 > sells_m5 * 1.5:
+            score += 1
+        else:
+            score -= 1
+
+        # Рост 5м
+        if 6 <= chg_5m <= 40:
+            score += 3
+        elif 3 <= chg_5m <= 55:
+            score += 1
+
+        if chg_h1 > 6: score += 1
+        if chg_h1 > 18: score += 1
+
+        # Возраст
+        if 4 <= age_min <= 14:
+            score += 5
+        elif 15 <= age_min <= 30:
+            score += 3
+        elif 31 <= age_min <= 50:
             score += 1
         else:
             score -= 2
 
-        # Рост 5м
-        if 7 <= chg_5m <= 38:
-            score += 3
-        elif 4 <= chg_5m <= 50:
+        if 0 < fdv < 800000: score += 1
+        if 0 < fdv < 400000: score += 1
+
+        if liq > 0 and vol_5m / liq > 0.35:
             score += 1
 
-        if chg_h1 > 8: score += 1
-        if chg_h1 > 20: score += 1
-
-        # Возраст
-        if 4 <= age_min <= 12:
+        # Киты
+        if avg_buy >= 2200:
             score += 5
-        elif 13 <= age_min <= 25:
+        elif avg_buy >= 900:
             score += 3
-        elif 26 <= age_min <= 40:
-            score += 1
-        else:
-            score -= 3
-
-        if 0 < fdv < 700000: score += 1
-        if 0 < fdv < 350000: score += 1
-
-        if liq > 0 and vol_5m / liq > 0.40:
-            score += 1
-
-        # ===== УСИЛЕННЫЕ КИТЫ =====
-        if avg_buy >= 2500:
-            score += 5
-        elif avg_buy >= 1000:
-            score += 3
-        elif avg_buy >= 250:
+        elif avg_buy >= 220:
             score += 2
-        elif avg_buy >= 120:
+        elif avg_buy >= 100:
             score += 1
-        elif avg_buy < 55:
+        elif avg_buy < 50:
             score -= 2
 
         score = max(0, min(score, 20))
 
         # === Теги ===
         is_early_mega = (
-            4 <= age_min <= EARLY_AGE_MAX
+            4 <= age_min <= 25
             and liq >= early_liq
             and vol_5m >= early_vol
             and buys_m5 >= early_buys
-            and buys_m5 > sells_m5 * 2.0
-            and 7 <= chg_5m <= 38
-            and fdv < 1_300_000
-            and score >= 13
+            and buys_m5 > sells_m5 * 1.9
+            and 6 <= chg_5m <= 40
+            and fdv < 1_500_000
+            and score >= 12
         )
 
         is_strong_pump = (
-            age_min <= 70
+            age_min <= 80
             and liq >= normal_liq
             and vol_5m >= normal_vol
             and buys_m5 >= normal_buys
-            and buys_m5 > sells_m5 * 1.7
-            and 5 <= chg_5m <= 55
+            and buys_m5 > sells_m5 * 1.5
+            and 4 <= chg_5m <= 60
             and chg_h1 > 0
-            and fdv < 3_500_000
-            and score >= 13
+            and fdv < 4_000_000
+            and score >= 12
         )
 
         is_clean_demand = (
-            age_min <= 80
-            and liq >= 6000
-            and vol_5m >= 1800
-            and buys_m5 >= 12
-            and sells_m5 <= max(2, int(buys_m5 * 0.28))
-            and chg_5m >= 4
-            and score >= 12
+            age_min <= 85
+            and liq >= 5500
+            and vol_5m >= 1600
+            and buys_m5 >= 10
+            and sells_m5 <= max(3, int(buys_m5 * 0.32))
+            and chg_5m >= 3
+            and score >= 11
         )
 
         is_big_buyer = (
             age_min <= 90
-            and liq >= 5000
-            and vol_5m >= 2000
+            and liq >= 4500
+            and vol_5m >= 1800
             and buys_m5 >= 5
-            and avg_buy >= 250
-            and buys_m5 > sells_m5 * 1.4
+            and avg_buy >= 220
+            and buys_m5 > sells_m5 * 1.35
             and chg_5m > 0
         )
 
         is_whale = (
-            age_min <= 70
-            and liq >= 10000
-            and vol_5m >= 3000
+            age_min <= 75
+            and liq >= 9000
+            and vol_5m >= 2800
             and buys_m5 >= 4
-            and avg_buy >= 1000
-            and buys_m5 > sells_m5 * 1.5
+            and avg_buy >= 900
+            and buys_m5 > sells_m5 * 1.4
             and chg_5m > 0
         )
 
         is_mega_whale = (
-            age_min <= 60
-            and liq >= 12000
-            and vol_5m >= 4000
+            age_min <= 65
+            and liq >= 11000
+            and vol_5m >= 3500
             and buys_m5 >= 3
-            and avg_buy >= 2500
-            and buys_m5 > sells_m5 * 1.4
+            and avg_buy >= 2200
+            and buys_m5 > sells_m5 * 1.3
             and chg_5m > 0
         )
 
@@ -603,9 +603,9 @@ def analyze_token(t: dict) -> Optional[dict]:
         if is_clean_demand:
             tags.append("💎 ЧИСТЫЙ СПРОС")
         if is_mega_whale:
-            tags.append("🐋🐋 МЕГА-КИТ ($2500+)")
+            tags.append("🐋🐋 МЕГА-КИТ ($2200+)")
         elif is_whale:
-            tags.append("🐳 КИТ ($1000+)")
+            tags.append("🐳 КИТ ($900+)")
         elif is_big_buyer:
             tags.append("🐋 КРУПНЫЙ ПОКУПАТЕЛЬ")
 
@@ -618,9 +618,9 @@ def analyze_token(t: dict) -> Optional[dict]:
             or is_clean_demand
             or is_mega_whale
             or is_whale
-            or (is_strong_pump and score >= 14 and sells_m5 <= buys_m5 * 0.45)
-            or (is_big_buyer and score >= 13)
-            or score >= 14
+            or (is_strong_pump and score >= 12)
+            or (is_big_buyer and score >= 12)
+            or score >= 13
         )
 
         if not ok:
@@ -895,8 +895,8 @@ def main():
 
     start_msg = (
         f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n"
-        f"🐋 Киты усилены (Мега-кит $2500+)\n"
-        f"🎯 Фильтр под максимальный % плюса\n"
+        f"🎯 Фильтр слегка ослаблен (больше сигналов)\n"
+        f"🐋 Киты усилены\n"
         f"🌐 Сетей: {len(ALLOWED_CHAINS)}\n"
         f"📊 Веб-панель активна"
     )
