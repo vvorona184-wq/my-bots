@@ -1,642 +1,485 @@
 import os
 import time
 import json
-import logging
-import threading
 import requests
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple
-from collections import deque
+import statistics
+import threading
+from datetime import datetime, timezone, timedelta
+from flask import Flask
 
-# ====================== КОНФИГ v5.0 ======================
-VERSION = "v5.0"
-SCAN_INTERVAL = 300  # 5 мин, чтобы не спамить API
-MAX_WORKERS = 7
-REQUEST_TIMEOUT = 18
-MAX_RETRIES = 3
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+ODDS_KEY = os.getenv("ODDS_API_KEY")
+PORT = int(os.getenv("PORT", 10000))
 
-# --- НОВЫЕ ФИЛЬТРЫ v5.0 - ГЛАВНЫЙ ФИКС ---
-AGE_MIN_MIN = 20      # Было 4 мин -> теперь минимум 20 мин, раги отсекаются
-AGE_MAX_MIN = 120     # Макс 2 часа
-MIN_LIQ = 30000       # Было 4500 -> теперь 30к, иначе не выйти
-MIN_VOL_5M = 2500
-MAX_FDV = 2000000
-# Покупаем НЕ на пампе, а на откате после пампа:
-H1_MIN_PCT = 8        # За час должен был вырасти минимум +8%
-H1_MAX_PCT = 60       # Но не больше +60%, иначе уже поздно
-M5_MIN_PCT = -15      # За 5 мин - откат или боковик
-M5_MAX_PCT = 3        # НЕ покупаем если +3% и выше за 5 мин - это вершина!
+if not all([TELEGRAM_TOKEN, CHAT_ID, ODDS_KEY]):
+    raise SystemExit("❌ Нужны TELEGRAM_TOKEN, TELEGRAM_CHAT_ID и ODDS_API_KEY")
 
-MAX_TRADES_5M = 200
+# --- ВЕБ-СЕРВИС ДЛЯ RENDER FREE ---
+app = Flask(__name__)
 
-ALLOWED_CHAINS = {
-    "solana", "base", "bsc", "ethereum", "arbitrum", "polygon",
-    "avalanche", "optimism", "fantom", "cronos", "linea",
-    "mantle", "scroll", "blast", "zksync"
+@app.route("/")
+def home():
+    return "OK - Sport Bot v7 (regions + h2h/spreads/totals) is running! ✅", 200
+
+@app.route("/health")
+def health():
+    return "OK", 200
+
+def run_web():
+    app.run(host="0.0.0.0", port=PORT)
+
+threading.Thread(target=run_web, daemon=True).start()
+
+SPORTS = [
+    "icehockey_nhl", "icehockey_khl", "basketball_nba",
+    "soccer_epl", "soccer_spain_la_liga", "soccer_italy_serie_a",
+    "soccer_germany_bundesliga", "soccer_france_ligue_one",
+    "soccer_uefa_champs_league", "soccer_uefa_europa_league",
+    "tennis_atp", "tennis_wta",
+]
+
+SPORT_NAMES = {
+    "icehockey_nhl": "🏒 НХЛ",
+    "icehockey_khl": "🏒 КХЛ",
+    "basketball_nba": "🏀 НБА",
+    "soccer_epl": "⚽ Англия",
+    "soccer_spain_la_liga": "⚽ Испания",
+    "soccer_italy_serie_a": "⚽ Италия",
+    "soccer_germany_bundesliga": "⚽ Германия",
+    "soccer_france_ligue_one": "⚽ Франция",
+    "soccer_uefa_champs_league": "⚽ ЛЧ",
+    "soccer_uefa_europa_league": "⚽ ЛЕ",
+    "tennis_atp": "🎾 ATP",
+    "tennis_wta": "🎾 WTA",
 }
 
-SENT_FILE = "sent_tokens.json"
-STATS_FILE = "stats.json"
-TRACKED_FILE = "tracked.json"
-RECENT_FILE = "recent_signals.json"
+BETS_FILE = "bets.json"
+HISTORY_FILE = "odds_history.json"
+UPDATE_OFFSET_FILE = "update_offset.json"
+SIGNAL_COOLDOWN_HOURS = 2
+HISTORY_KEEP_DAYS = 3
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-7s | %(message)s",
-    datefmt="%H:%M:%S"
-)
-log = logging.getLogger("pump-hunter")
-
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TOKEN") or os.environ.get("BOT_TOKEN") or ""
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID") or os.environ.get("CHATID") or ""
-
-sent_tokens: Dict[str, float] = {}
-tracked: Dict[str, dict] = {}
-stats = {"total": 0, "win": 0, "loss": 0, "draw": 0, "total_pnl": 0.0}
-recent_signals = deque(maxlen=40)
-
-MARKET_WINRATE = 7.0
-MARKET_PNL = -17.0
-
-_backtest_sent = False
-_start_time = time.time()
-_last_scan_time = 0.0
-_session = requests.Session()
-_session.headers.update({"User-Agent": f"pump-hunter/{VERSION}"})
-
-# ====================== УТИЛИТЫ ======================
-def load_json(path: str, default):
+# --- Утилиты ---
+def load_json(path, default=None):
     try:
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-    except Exception as e:
-        log.warning(f"Не удалось загрузить {path}: {e}")
-    return default
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default if default is not None else ([] if "bets" in path else {})
 
-def save_json(path: str, data):
+def save_json(path, data):
     try:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        log.warning(f"Не удалось сохранить {path}: {e}")
+        print(f"Save error {path}: {e}")
 
-def load_state():
-    global sent_tokens, tracked, stats, MARKET_WINRATE, MARKET_PNL, recent_signals
-    now = time.time()
-    raw_sent = load_json(SENT_FILE, {})
-    sent_tokens = {k: v for k, v in raw_sent.items() if now - v < 24 * 3600}
-    tracked = load_json(TRACKED_FILE, {})
-    tracked = {k: v for k, v in tracked.items() if now - v.get("time", 0) < 1800}
-    loaded_stats = load_json(STATS_FILE, {})
-    if loaded_stats:
-        stats.update({k: v for k, v in loaded_stats.items() if k in stats})
-        if "market_winrate" in loaded_stats:
-            MARKET_WINRATE = float(loaded_stats["market_winrate"])
-        if "market_pnl" in loaded_stats:
-            MARKET_PNL = float(loaded_stats["market_pnl"])
-    loaded_recent = load_json(RECENT_FILE, [])
-    recent_signals = deque(loaded_recent, maxlen=40)
-    log.info(f"Состояние: sent={len(sent_tokens)} | tracked={len(tracked)} | stats={stats['total']}")
-
-def save_state():
-    save_json(SENT_FILE, sent_tokens)
-    save_json(TRACKED_FILE, tracked)
-    to_save = stats.copy()
-    to_save["market_winrate"] = MARKET_WINRATE
-    to_save["market_pnl"] = MARKET_PNL
-    save_json(STATS_FILE, to_save)
-    save_json(RECENT_FILE, list(recent_signals))
-
-def already_sent(addr: str) -> bool:
-    return addr in sent_tokens and (time.time() - sent_tokens[addr] < 24 * 3600)
-
-def mark_sent(addr: str):
-    sent_tokens[addr] = time.time()
-    now = time.time()
-    for k in list(sent_tokens):
-        if now - sent_tokens[k] > 24 * 3600:
-            del sent_tokens[k]
-    save_json(SENT_FILE, sent_tokens)
-
-def safe_float(val, default=0.0) -> float:
+def send(msg: str):
     try:
-        return float(val or 0)
-    except Exception:
-        return default
-
-def safe_int(val, default=0) -> int:
-    try:
-        return int(val or 0)
-    except Exception:
-        return default
-
-def format_uptime(seconds: float) -> str:
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    return f"{h}ч {m}м"
-
-# ====================== TELEGRAM ======================
-def send_telegram(text: str, max_tries: int = 3) -> bool:
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        return False
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
-    for attempt in range(max_tries):
-        try:
-            r = _session.post(url, json=payload, timeout=15)
-            if r.status_code == 200:
-                return True
-            if r.status_code == 429:
-                retry_after = int(r.headers.get("Retry-After", 5))
-                time.sleep(retry_after + 1)
-                continue
-        except Exception as e:
-            log.warning(f"Telegram: {e}")
-        time.sleep(1.5 * (attempt + 1))
-    return False
-
-# ====================== API ======================
-def request_with_retry(url: str, timeout: int = REQUEST_TIMEOUT) -> Optional[dict]:
-    for attempt in range(MAX_RETRIES):
-        try:
-            r = _session.get(url, timeout=timeout)
-            if r.status_code == 200:
-                return r.json()
-            if r.status_code == 429:
-                time.sleep(2 ** attempt + 1)
-                continue
-            return None
-        except Exception:
-            time.sleep(0.7 * (attempt + 1))
-    return None
-
-def get_new_tokens_balanced() -> List[dict]:
-    data = request_with_retry("https://api.dexscreener.com/token-profiles/latest/v1")
-    if not data:
-        return []
-    by_chain = {c: [] for c in ALLOWED_CHAINS}
-    for t in data:
-        ch = (t.get("chainId") or "").lower()
-        if ch in by_chain:
-            by_chain[ch].append(t)
-    result = []
-    result += by_chain["solana"][:12]
-    result += by_chain["base"][:9]
-    result += by_chain["bsc"][:9]
-    result += by_chain["ethereum"][:5]
-    result += by_chain["arbitrum"][:4]
-    result += by_chain["polygon"][:4]
-    result += by_chain["avalanche"][:4]
-    result += by_chain["optimism"][:3]
-    result += by_chain["fantom"][:3]
-    result += by_chain["cronos"][:3]
-    result += by_chain["linea"][:3]
-    result += by_chain["mantle"][:2]
-    result += by_chain["scroll"][:2]
-    result += by_chain["blast"][:2]
-    result += by_chain["zksync"][:2]
-    log.info(f"DexScreener после фильтра: {len(result)} токенов")
-    return result
-
-def get_pair_data(token_address: str) -> Optional[dict]:
-    data = request_with_retry(f"https://api.dexscreener.com/latest/dex/tokens/{token_address}")
-    if not data:
-        return None
-    pairs = data.get("pairs") or []
-    if not pairs:
-        return None
-    pairs.sort(key=lambda p: safe_float((p.get("liquidity") or {}).get("usd")), reverse=True)
-    return pairs[0]
-
-CHAIN_IDS = {
-    "ethereum": "1", "bsc": "56", "arbitrum": "42161", "polygon": "137",
-    "base": "8453", "optimism": "10", "avalanche": "43114", "fantom": "250",
-    "cronos": "25", "linea": "59144", "mantle": "5000", "scroll": "534352",
-    "blast": "81457", "zksync": "324",
-}
-
-def check_scam(chain: str, addr: str) -> Tuple[bool, List[str], Optional[str]]:
-    chain = chain.lower()
-    if chain == "solana":
-        return False, [], f"https://rugcheck.xyz/tokens/{addr}"
-    cid = CHAIN_IDS.get(chain)
-    if not cid:
-        return False, [], None
-    data = request_with_retry(
-        f"https://api.gopluslabs.io/api/v1/token_security/{cid}?contract_addresses={addr}",
-        timeout=12
-    )
-    if not data:
-        return False, [], None
-    res = data.get("result") or {}
-    info = res.get(addr.lower()) or res.get(addr) or {}
-    if not info:
-        return False, [], None
-    reasons = []
-    dangerous = False
-    if info.get("is_honeypot") == "1":
-        reasons.append("HONEYPOT — НЕЛЬЗЯ ПРОДАТЬ!")
-        dangerous = True
-    if info.get("is_mintable") == "1":
-        reasons.append("Может допечатать токены")
-    if info.get("is_proxy") == "1":
-        reasons.append("Proxy-контракт")
-    if info.get("can_take_back_ownership") == "1":
-        reasons.append("Создатель может вернуть права")
-    if info.get("is_open_source") == "0":
-        reasons.append("Код закрыт")
-    # v5.0: налог на покупку/продажу > 10% = скам
-    try:
-        buy_tax = float(info.get("buy_tax") or 0)
-        sell_tax = float(info.get("sell_tax") or 0)
-        if buy_tax > 10 or sell_tax > 10:
-            reasons.append(f"Высокий налог: buy {buy_tax}% / sell {sell_tax}%")
-            dangerous = True
-    except Exception:
-        pass
-    return dangerous, reasons, None
-
-# ====================== ТРЕКЕР v5.0 - 15 мин, с Тейком/Стопом ======================
-def check_tracked():
-    if not tracked:
-        return
-    now = time.time()
-    to_delete = []
-    for addr, info in list(tracked.items()):
-        if now - info["time"] < 900:  # Было 3600, стало 900 = 15 мин
-            continue
-        pair = get_pair_data(addr)
-        if not pair:
-            to_delete.append(addr)
-            continue
-        try:
-            new_price = safe_float(pair.get("priceUsd"))
-            old_price = info["price"]
-            if old_price <= 0 or new_price <= 0:
-                to_delete.append(addr)
-                continue
-            pnl = (new_price - old_price) / old_price * 100
-            stats["total"] += 1
-            stats["total_pnl"] += pnl
-            if pnl > 10:
-                stats["win"] += 1
-                emoji, verdict = "🟢", "✅ Сработал! (Тейк +30% / Стоп -15%)"
-            elif pnl < -10:
-                stats["loss"] += 1
-                emoji, verdict = "🔴", "❌ Не сработал - СТОП"
-            else:
-                stats["draw"] += 1
-                emoji, verdict = "➖", "➖ Боковик"
-            tot = stats["total"]
-            avg_pnl = stats["total_pnl"] / tot if tot else 0
-            winrate = stats["win"] / tot * 100 if tot else 0
-            msg = (
-                f"📊 <b>ИТОГ СИГНАЛА (15м) v5.0</b>\n\n"
-                f"🪙 <b>{info['name']}</b>\n🌐 {info['chain']}\n"
-                f"💵 Вход: ${old_price:.8f} → Выход: ${new_price:.8f}\n"
-                f"{emoji} Изменение: {pnl:+.1f}%\n{verdict}\n\n"
-                f"📈 <b>ОБЩАЯ СТАТА ФИЛЬТРА:</b>\n"
-                f"Всего: {stats['total']} | Побед: {stats['win']} | Поражений: {stats['loss']}\n"
-                f"Винрейт фильтра: {winrate:.0f}% (рынок: {MARKET_WINRATE:.0f}%)\n"
-                f"Средний PnL: {avg_pnl:+.1f}% (рынок: {MARKET_PNL:+.1f}%)"
-            )
-            send_telegram(msg)
-            log.info(f"TRACKED {info['name']} → {pnl:+.1f}%")
-        except Exception as e:
-            log.warning(f"Tracked {addr}: {e}")
-        to_delete.append(addr)
-    for addr in to_delete:
-        tracked.pop(addr, None)
-    if to_delete:
-        save_state()
-
-# ====================== АНАЛИЗ ТОКЕНА v5.0 - ПОКУПКА НА ОТКАТЕ ======================
-def analyze_token(t: dict) -> Optional[dict]:
-    addr = t.get("tokenAddress")
-    if not addr or already_sent(addr):
-        return None
-    pair = get_pair_data(addr)
-    if not pair:
-        return None
-    try:
-        bt = pair.get("baseToken") or {}
-        qt = pair.get("quoteToken") or {}
-        name = f"{bt.get('symbol', '?')} / {qt.get('symbol', '')}"
-        chain = (pair.get("chainId") or "?").lower()
-        if chain not in ALLOWED_CHAINS:
-            return None
-        liq = safe_float((pair.get("liquidity") or {}).get("usd"))
-        vol_5m = safe_float((pair.get("volume") or {}).get("m5"))
-        chg_5m = safe_float((pair.get("priceChange") or {}).get("m5"))
-        chg_h1 = safe_float((pair.get("priceChange") or {}).get("h1"))
-        chg_24h = safe_float((pair.get("priceChange") or {}).get("h24"))
-        price_usd = safe_float(pair.get("priceUsd"))
-        fdv = safe_float(pair.get("fdv"))
-        url = pair.get("url", "")
-        tx5 = (pair.get("txns") or {}).get("m5") or {}
-        buys_m5 = safe_int(tx5.get("buys"))
-        sells_m5 = safe_int(tx5.get("sells"))
-        trades_5m = buys_m5 + sells_m5
-        avg_buy = vol_5m / buys_m5 if buys_m5 > 0 else 0
-        created = pair.get("pairCreatedAt") or 0
-        age_min = (int(time.time() * 1000) - created) // 60000 if created else 9999
-        age_str = "?" if age_min > 10000 else (f"{age_min} мин" if age_min < 60 else f"{age_min // 60}ч {age_min % 60}мин")
-
-        # === ЖЁСТКИЕ ФИЛЬТРЫ v5.0 ===
-        if age_min < AGE_MIN_MIN or age_min > AGE_MAX_MIN:
-            return None
-        if liq < MIN_LIQ:  # ГЛАВНЫЙ ФИКС: нет ликвидности = нет сигнала
-            return None
-        if vol_5m < MIN_VOL_5M:
-            return None
-        if fdv <= 0 or fdv > MAX_FDV:
-            return None
-        # НЕ ПОКУПАЕМ НА ПАМПЕ - только откат!
-        if chg_h1 < H1_MIN_PCT or chg_h1 > H1_MAX_PCT:
-            return None
-        if chg_5m < M5_MIN_PCT or chg_5m > M5_MAX_PCT:
-            return None
-        if trades_5m > MAX_TRADES_5M:
-            return None
-        if trades_5m < 8:  # Слишком мертвый
-            return None
-        # Продажи не должны доминировать - иначе это слив, а не откат
-        if sells_m5 > buys_m5 * 1.8:
-            return None
-
-        # === СКОРИНГ v5.0 ===
-        score = 0
-        if liq >= 50000: score += 3
-        elif liq >= 30000: score += 1
-        if vol_5m >= 5000: score += 2
-        if buys_m5 >= 15: score += 2
-        if buys_m5 > sells_m5 * 1.5: score += 2
-        elif buys_m5 > sells_m5: score += 1
-        # Идеальный откат -5%...0%
-        if -8 <= chg_5m <= 0: score += 4
-        elif -15 <= chg_5m < -8: score += 2
-        # Рост за час 15-40% - здоровый тренд
-        if 15 <= chg_h1 <= 40: score += 3
-        elif 8 <= chg_h1 < 15: score += 1
-        # Возраст 30-90 мин - уже выжил
-        if 30 <= age_min <= 90: score += 2
-        if avg_buy >= 200: score += 2
-        if liq > 0 and 0.05 < vol_5m / liq < 0.35: score += 1  # Не накрутка
-
-        score = max(0, min(score, 20))
-        if score < 12:
-            return None
-
-        dangerous, scam_reasons, rugcheck = check_scam(chain, addr)
-        if dangerous:
-            mark_sent(addr)
-            return None
-
-        # Цели для трейдера
-        take_profit = price_usd * 1.30
-        stop_loss = price_usd * 0.85
-
-        return {
-            "addr": addr, "name": name, "chain": chain, "price": price_usd,
-            "liq": liq, "vol_5m": vol_5m, "avg_buy": avg_buy,
-            "chg_5m": chg_5m, "chg_h1": chg_h1, "chg_24h": chg_24h,
-            "buys": buys_m5, "sells": sells_m5, "fdv": fdv,
-            "age_str": age_str, "score": score,
-            "tags": ["🔄 ОТКАТ ПОСЛЕ ПАМПА v5.0"],
-            "url": url, "scam_reasons": scam_reasons, "rugcheck": rugcheck,
-            "time": time.time(), "tp": take_profit, "sl": stop_loss
-        }
-    except Exception:
-        return None
-
-def scan_once():
-    global _last_scan_time
-    tokens = get_new_tokens_balanced()
-    if not tokens:
-        return
-    log.info(f"Сканируем {len(tokens)} токенов")
-    results = []
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futures = [ex.submit(analyze_token, t) for t in tokens]
-        for fut in as_completed(futures):
-            res = fut.result()
-            if res:
-                results.append(res)
-    results.sort(key=lambda x: x["score"], reverse=True)
-    for res in results:
-        addr = res["addr"]
-        if already_sent(addr):
-            continue
-        mark_sent(addr)
-        tracked[addr] = {"name": res["name"], "price": res["price"], "time": time.time(), "chain": res["chain"]}
-        recent_signals.appendleft({
-            "name": res["name"], "chain": res["chain"], "score": res["score"],
-            "price": res["price"], "liq": res["liq"], "vol_5m": res["vol_5m"],
-            "chg_5m": res["chg_5m"], "tags": res["tags"], "time": res["time"], "addr": addr
-        })
-        save_state()
-        tags_text = "\n".join([f"<b>{t}</b>" for t in res["tags"]]) + "\n"
-        if res["chain"] == "solana" and res["rugcheck"]:
-            scam_text = f"\n🔍 <b>Проверь сам:</b> <a href='{res['rugcheck']}'>RugCheck</a>\n"
-        elif res["scam_reasons"]:
-            scam_text = "\n⚠️ <b>Риски:</b>\n" + "\n".join(res["scam_reasons"]) + "\n"
-        else:
-            scam_text = "\n✅ <b>Проверка на скам: чисто</b>\n"
-        msg = (
-            f"🚀 <b>СИГНАЛ {VERSION} - ОТКАТ</b>\n"
-            f"{tags_text}\n"
-            f"🪙 <b>{res['name']}</b>\n"
-            f"🌐 Сеть: {res['chain']}\n"
-            f"⏰ Возраст: {res['age_str']}\n"
-            f"⭐ Скор: {res['score']}/20\n"
-            f"💵 Цена входа: ${res['price']:.8f}\n"
-            f"🎯 Тейк +30%: ${res['tp']:.8f}\n"
-            f"🛑 Стоп -15%: ${res['sl']:.8f}\n"
-            f"💧 Ликв: ${res['liq']:.0f}\n"
-            f"📊 Объём 5м: ${res['vol_5m']:.0f}\n"
-            f"💰 Ср.чек: ${res['avg_buy']:.0f}\n"
-            f"📈 5м: {res['chg_5m']:.1f}% | 1ч: {res['chg_h1']:.1f}% | 24ч: {res['chg_24h']:.1f}%\n"
-            f"🟢 {res['buys']} / 🔴 {res['sells']}\n"
-            f"💰 FDV: ${res['fdv']:.0f}"
-            f"{scam_text}\n"
-            f"⚠️ Риск: ТОЛЬКО сумма, которую не жалко потерять!\n"
-            f"🔗 <a href='{res['url']}'>DexScreener</a>\n"
-            f"📋 <code>{addr}</code>"
+        if len(msg) > 4000:
+            msg = msg[:3990] + "…"
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={
+                "chat_id": CHAT_ID,
+                "text": msg,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
         )
-        send_telegram(msg)
-        log.info(f"СИГНАЛ {res['name']} [{res['chain']}] score={res['score']}")
-        time.sleep(1.2)
-    _last_scan_time = time.time()
+    except Exception as e:
+        print(f"TG error: {e}")
 
-# ====================== ВЕБ-ПАНЕЛЬ ======================
-def build_dashboard_html() -> str:
-    now = time.time()
-    uptime = format_uptime(now - _start_time)
-    last_scan = datetime.fromtimestamp(_last_scan_time, tz=timezone.utc).strftime("%H:%M:%S UTC") if _last_scan_time else "—"
-    tot = stats["total"]
-    winrate = (stats["win"] / tot * 100) if tot else 0
-    avg_pnl = (stats["total_pnl"] / tot) if tot else 0
-    tracked_rows = ""
-    for addr, info in sorted(tracked.items(), key=lambda x: x[1]["time"], reverse=True):
-        age_min = int((now - info["time"]) / 60)
-        tracked_rows += f"""
-        <tr>
-            <td>{info['name']}</td>
-            <td>{info['chain']}</td>
-            <td>${info['price']:.8f}</td>
-            <td>{age_min} мин назад</td>
-        </tr>"""
-    recent_rows = ""
-    for s in list(recent_signals)[:25]:
-        tags = ", ".join(s.get("tags", []))
-        t_str = datetime.fromtimestamp(s["time"], tz=timezone.utc).strftime("%H:%M")
-        recent_rows += f"""
-        <tr>
-            <td>{t_str}</td>
-            <td>{s['name']}</td>
-            <td>{s['chain']}</td>
-            <td>{s['score']}</td>
-            <td>{s['chg_5m']:.1f}%</td>
-            <td>${s['liq']:.0f}</td>
-            <td style="font-size:0.8em">{tags}</td>
-        </tr>"""
-    html = f"""<!DOCTYPE html>
-<html lang="ru">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="40">
-<title>Pump Hunter {VERSION}</title>
-<style>
-  :root {{ --bg:#0f1115; --card:#1a1d24; --accent:#3b82f6; --green:#22c55e; --red:#ef4444; --text:#e2e8f0; --muted:#94a3b8; }}
-    * {{ box-sizing:border-box; margin:0; padding:0; }}
-  body {{ font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--text); padding:20px; line-height:1.5; }}
-  h1 {{ font-size:1.6rem; margin-bottom:8px; }}
-  .subtitle {{ color:var(--muted); margin-bottom:24px; font-size:0.95rem; }}
-  .grid {{ display:grid; grid-template-columns:repeat(auto-fit, minmax(180px,1fr)); gap:16px; margin-bottom:28px; }}
-  .card {{ background:var(--card); border-radius:12px; padding:18px; border:1px solid #2a2f3a; }}
-  .card .label {{ color:var(--muted); font-size:0.8rem; margin-bottom:6px; }}
-  .card .value {{ font-size:1.5rem; font-weight:700; }}
-  .green {{ color:var(--green); }}
-  .red {{ color:var(--red); }}
-  table {{ width:100%; border-collapse:collapse; font-size:0.9rem; }}
-  th, td {{ padding:10px 12px; text-align:left; border-bottom:1px solid #2a2f3a; }}
-  th {{ color:var(--muted); font-weight:600; font-size:0.8rem; }}
-  .section {{ margin-bottom:32px; }}
-  .section h2 {{ font-size:1.15rem; margin-bottom:12px; }}
-  a {{ color:var(--accent); }}
-  .footer {{ margin-top:40px; color:var(--muted); font-size:0.8rem; }}
-</style>
-</head>
-<body>
-  <h1>🚀 Pump Hunter <span style="font-size:0.9rem;color:var(--muted)">{VERSION}</span></h1>
-  <div class="subtitle">Аптайм: {uptime} · Последний скан: {last_scan} · Авто-обновление 40 сек</div>
-  <div class="grid">
-    <div class="card"><div class="label">Всего сигналов</div><div class="value">{stats['total']}</div></div>
-    <div class="card"><div class="label">Винрейт фильтра</div><div class="value {'green' if winrate >= MARKET_WINRATE else 'red'}">{winrate:.1f}%</div></div>
-    <div class="card"><div class="label">Средний PnL</div><div class="value {'green' if avg_pnl >= 0 else 'red'}">{avg_pnl:+.1f}%</div></div>
-    <div class="card"><div class="label">Победы / Поражения</div><div class="value">{stats['win']} / {stats['loss']}</div></div>
-    <div class="card"><div class="label">Рынок (винрейт)</div><div class="value">{MARKET_WINRATE:.1f}%</div></div>
-    <div class="card"><div class="label">Рынок (PnL)</div><div class="value">{MARKET_PNL:+.1f}%</div></div>
-    <div class="card"><div class="label">Сейчас отслеживается</div><div class="value">{len(tracked)}</div></div>
-    <div class="card"><div class="label">Сетей в работе</div><div class="value">{len(ALLOWED_CHAINS)}</div></div>
-  </div>
-  <div class="section">
-    <h2>📡 Сейчас отслеживается</h2>
-    <div class="card" style="overflow-x:auto">
-      <table>
-        <thead><tr><th>Токен</th><th>Сеть</th><th>Цена входа</th><th>Время</th></tr></thead>
-        <tbody>
-          {tracked_rows if tracked_rows else '<tr><td colspan="4" style="color:var(--muted)">Пусто</td></tr>'}
-        </tbody>
-      </table>
-    </div>
-  </div>
-  <div class="section">
-    <h2>🕒 Последние сигналы</h2>
-    <div class="card" style="overflow-x:auto">
-      <table>
-        <thead><tr><th>Время</th><th>Токен</th><th>Сеть</th><th>Скор</th><th>5м %</th><th>Ликв</th><th>Теги</th></tr></thead>
-        <tbody>
-          {recent_rows if recent_rows else '<tr><td colspan="7" style="color:var(--muted)">Пока нет сигналов</td></tr>'}
-        </tbody>
-      </table>
-    </div>
-  </div>
-  <div class="footer">
-    Сети: {', '.join(sorted(ALLOWED_CHAINS))}<br>
-    JSON API: <a href="/api/stats">/api/stats</a>
-  </div>
-</body>
-</html>"""
-    return html
+def get_last_update_id() -> int:
+    data = load_json(UPDATE_OFFSET_FILE, {"id": 0})
+    return int(data.get("id", 0))
 
-class DashboardHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path in ("/", "/index.html", "/dashboard"):
-            html = build_dashboard_html()
-            self.send_response(200)
-            self.send_header("Content-type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(html.encode("utf-8"))
-        elif self.path == "/api/stats":
-            data = {
-                "version": VERSION, "uptime_sec": int(time.time() - _start_time),
-                "last_scan": _last_scan_time, "stats": stats,
-                "market_winrate": MARKET_WINRATE, "market_pnl": MARKET_PNL,
-                "tracked_count": len(tracked), "tracked": list(tracked.values()),
-                "recent": list(recent_signals)[:20], "chains": sorted(ALLOWED_CHAINS)
-            }
-            body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
-            self.wfile.write(b"Not found")
-    def log_message(self, format, *args):
+def set_last_update_id(uid: int):
+    save_json(UPDATE_OFFSET_FILE, {"id": uid})
+
+# --- УЧЁТ СТАВОК ---
+def handle_command(text: str):
+    bets = load_json(BETS_FILE, [])
+    if not isinstance(bets, list):
+        bets = []
+
+    parts = text.strip().split()
+    if not parts:
+        return
+    cmd = parts[0].lower()
+
+    if cmd == "/add":
+        try:
+            if len(parts) < 5:
+                raise ValueError
+            league = parts[1]
+            stake = float(parts[-1])
+            coef = float(parts[-2])
+            team = " ".join(parts[2:-2])
+            if not team:
+                raise ValueError
+
+            next_id = max((b.get("id", 0) for b in bets), default=0) + 1
+            bets.append({
+                "id": next_id,
+                "league": league,
+                "team": team,
+                "coef": coef,
+                "stake": stake,
+                "result": "open",
+                "date": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+            })
+            save_json(BETS_FILE, bets)
+            send(
+                f"✅ Ставка #{next_id} записана\n"
+                f"{league} | {team} | Кэф {coef} | Сумма {stake}\n"
+                f"После матча: /win {next_id} или /lose {next_id}"
+            )
+        except Exception:
+            send("❌ Формат:\n/add НХЛ Boston Bruins 2.45 200\n"
+                 "/add НБА Over 225.5 1.91 300\n"
+                 "/add НХЛ Colorado -1.5 1.95 200")
+
+    elif cmd in ("/win", "/lose"):
+        try:
+            bet_id = int(parts[1])
+            for b in bets:
+                if b["id"] == bet_id and b["result"] == "open":
+                    b["result"] = "win" if cmd == "/win" else "lose"
+                    b["profit"] = (b["coef"] - 1) * b["stake"] if cmd == "/win" else -b["stake"]
+                    save_json(BETS_FILE, bets)
+                    emoji = "🟢 Выигрыш" if cmd == "/win" else "🔴 Проигрыш"
+                    send(f"{emoji} #{bet_id}\nПрибыль: {b['profit']:+.0f}")
+                    return
+            send("Ставка не найдена или уже закрыта")
+        except Exception:
+            send("Формат: /win 1  или  /lose 1")
+
+    elif cmd == "/stats":
+        closed = [b for b in bets if b.get("result") != "open"]
+        if not closed:
+            send("Пока нет закрытых ставок")
+            return
+        total_stake = sum(b["stake"] for b in closed)
+        total_profit = sum(b.get("profit", 0) for b in closed)
+        wins = sum(1 for b in closed if b["result"] == "win")
+        roi = (total_profit / total_stake * 100) if total_stake else 0
+        send(
+            f"📊 <b>СТАТИСТИКА</b>\n"
+            f"Всего: {len(closed)} | Выиграно: {wins}\n"
+            f"Винрейт: {wins / len(closed) * 100:.1f}%\n"
+            f"Оборот: {total_stake:.0f}\n"
+            f"Прибыль: {total_profit:+.0f}\n"
+            f"ROI: {roi:+.2f}%"
+        )
+
+    elif cmd == "/open":
+        open_bets = [b for b in bets if b.get("result") == "open"]
+        if not open_bets:
+            send("Нет открытых ставок")
+            return
+        lines = ["📋 <b>Открытые:</b>"]
+        for b in open_bets:
+            lines.append(f"#{b['id']} {b['league']} {b['team']} {b['coef']} × {b['stake']}")
+            send("\n".join(lines))
+
+    elif cmd == "/help":
+        send(
+            "📖 <b>Команды</b>\n"
+            "/add НХЛ Boston Bruins 2.45 200\n"
+            "/add НБА Over 225.5 1.91 300\n"
+            "/add НХЛ Colorado -1.5 1.95 200\n"
+            "/win 1  |  /lose 1\n"
+            "/open  |  /stats\n"
+            "/help"
+        )
+
+def check_updates():
+    try:
+        last_id = get_last_update_id()
+        r = requests.get(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
+            params={"offset": last_id + 1, "timeout": 5},
+            timeout=12,
+        )
+        data = r.json()
+        for upd in data.get("result", []):
+            uid = upd["update_id"]
+            set_last_update_id(uid)
+            text = upd.get("message", {}).get("text", "")
+            if text.startswith("/"):
+                handle_command(text)
+    except Exception as e:
+        print(f"Updates error: {e}")
+
+# --- ГЛАВНЫЙ ФИЛЬТР v7 ---
+def process_outcome(
+    sport: str,
+    g: dict,
+    market_key: str,
+    selection: str,
+    point,
+    plist: list,
+    pinnacle: dict,
+    betfair: dict,
+    history: dict,
+    sent_signals: dict,
+    now: datetime,
+    game_signals: set,
+):
+    if len(plist) < 3:
         return
 
-def start_web_server():
-    port = int(os.environ.get("PORT", 10000))
+    best = max(plist)
+    avg = statistics.mean(plist)
+
+    pin_price = pinnacle.get(selection)
+    bet_price = betfair.get(selection)
+
+    # Pinnacle обязателен
+    if not pin_price:
+        return
+
+    # Value относительно Pinnacle
+    value_vs_pin = (best / pin_price - 1) * 100
+
+    if value_vs_pin < 6.0:
+        return
+
+    if not (1.55 <= best <= 4.50):
+        return
+
+    # Soft не должен быть слишком далеко от sharp
+    if best > pin_price * 1.25:
+        return
+
+    if bet_price and abs(bet_price - best) / best > 0.15:
+        return
+
+    point_str = f"_{point}" if point is not None else ""
+    hist_key = f"{g['id']}_{market_key}_{selection}{point_str}"
+
+    prev = history.get(hist_key, {})
+    prev_best = prev.get("best")
+    drop = 0.0
+    if prev_best:
+        drop = (prev_best - best) / prev_best * 100
+
+    history[hist_key] = {
+        "best": best,
+        "pin": pin_price,
+        "time": now.isoformat(timespec="minutes"),
+    }
+
+    if prev_best is None:
+        return
+
+    strong_pin = pin_price <= avg * 0.97
+    if drop < 1.5 and not strong_pin:
+        return
+
     try:
-        server = HTTPServer(("0.0.0.0", port), DashboardHandler)
-        log.info(f"Веб-панель: http://0.0.0.0:{port}/")
-        server.serve_forever()
+        start = datetime.fromisoformat(g.get("commence_time", "").replace("Z", "+00:00"))
+        hours_left = (start - now).total_seconds() / 3600
+        if hours_left < 0.7 or hours_left > 36:
+            return
+    except Exception:
+        hours_left = 99.0
+
+    last_sent = sent_signals.get(hist_key)
+    if last_sent:
+        try:
+            last_dt = datetime.fromisoformat(last_sent)
+            if (now - last_dt).total_seconds() < SIGNAL_COOLDOWN_HOURS * 3600:
+                return
+        except Exception:
+            pass
+
+    # Не сигналим обе стороны одного матча
+    game_side_key = f"{g['id']}_{market_key}"
+    if game_side_key in game_signals:
+        return
+    game_signals.add(game_side_key)
+
+    league = SPORT_NAMES.get(sport, sport)
+    home = g.get("home_team", "")
+    away = g.get("away_team", "")
+    game_time = g.get("commence_time", "")[:16].replace("T", " ")
+    search = f"{home} {away}".replace(" ", "+")
+
+    if market_key == "h2h":
+        market_label = "1X2 / Победа"
+        bet_display = selection
+        add_suggestion = f"/add {league.split()[-1]} {selection} {best} 200"
+    elif market_key == "spreads":
+        market_label = "Фора"
+        sign = "+" if point and point > 0 else ""
+        bet_display = f"{selection} {sign}{point}"
+        add_suggestion = f"/add {league.split()[-1]} {selection} {sign}{point} {best} 200"
+    else:
+        market_label = "Тотал"
+        bet_display = f"{selection} {point}"
+        add_suggestion = f"/add {league.split()[-1]} {selection} {point} {best} 200"
+
+    send(
+        f"🎯 <b>VALUE +{value_vs_pin:.1f}% vs Pinnacle | {market_label}</b>\n"
+        f"{league}\n"
+        f"🏟 {home} vs {away}\n"
+        f"Ставка: <b>{bet_display}</b>\n"
+        f"Кэф: <b>{best}</b> | Pinnacle: <b>{pin_price}</b> | Средний: {avg:.2f}\n"
+        f"📌 Betfair: {bet_price if bet_price else '—'}\n"
+        f"📉 Падение кэфа: {drop:.1f}%\n"
+        f"🕐 Начало: {game_time} | До матча: {hours_left:.1f}ч\n"
+        f"⚠️ Проверь состав:\n"
+        f"https://www.flashscore.com/search/?q={search}\n"
+        f"Записать: {add_suggestion}"
+    )
+
+    sent_signals[hist_key] = now.isoformat(timespec="minutes")
+    time.sleep(0.6)
+
+def check_sport(sport: str, history: dict, sent_signals: dict):
+    try:
+        r = requests.get(
+            f"https://api.the-odds-api.com/v4/sports/{sport}/odds",
+            params={
+                "apiKey": ODDS_KEY,
+                "regions": "eu,uk,us",              # ← Вариант 1: все букмекеры из этих регионов
+                "markets": "h2h,spreads,totals",
+                "oddsFormat": "decimal",
+            },
+            timeout=30,
+        )
+        if r.status_code != 200:
+            print(f"{sport} → {r.status_code}")
+            return
+
+        # Можно смотреть оставшиеся кредиты
+        remaining = r.headers.get("x-requests-remaining")
+        if remaining:
+            print(f"{sport} | credits left: {remaining}")
+
+        games = r.json()
+        now = datetime.now(timezone.utc)
+
+        for g in games:
+            market_data = {"h2h": {}, "spreads": {}, "totals": {}}
+            pinnacle = {"h2h": {}, "spreads": {}, "totals": {}}
+            betfair = {"h2h": {}, "spreads": {}, "totals": {}}
+
+            for book in g.get("bookmakers", []):
+                key = book.get("key", "").lower()
+                is_pinnacle = "pinnacle" in key
+                is_betfair = "betfair" in key
+
+                for market in book.get("markets", []):
+                    mkey = market.get("key")
+                    if mkey not in ("h2h", "spreads", "totals"):
+                        continue
+
+                    for o in market.get("outcomes", []):
+                        name = o["name"]
+                        price = o["price"]
+                        point = o.get("point")
+
+                        if mkey == "h2h":
+                            sel = name
+                            if name.lower() in ("draw", "ничья", "x"):
+                                continue
+                        else:
+                            sel = f"{name}_{point}" if point is not None else name
+
+                        market_data[mkey].setdefault(sel, []).append(price)
+
+                        if is_pinnacle:
+                            pinnacle[mkey][sel] = price
+                        if is_betfair:
+                            betfair[mkey][sel] = price
+
+            game_signals = set()
+
+            for mkey, outcomes in market_data.items():
+                for sel, plist in outcomes.items():
+                    if mkey == "h2h":
+                        selection = sel
+                        point = None
+                    else:
+                        if "_" in sel:
+                            parts = sel.rsplit("_", 1)
+                            selection = parts[0]
+                            try:
+                                point = float(parts[1])
+                            except ValueError:
+                                point = None
+                        else:
+                            selection = sel
+                            point = None
+
+                    process_outcome(
+                        sport=sport,
+                        g=g,
+                        market_key=mkey,
+                        selection=selection,
+                        point=point,
+                        plist=plist,
+                        pinnacle=pinnacle[mkey],
+                        betfair=betfair[mkey],
+                        history=history,
+                        sent_signals=sent_signals,
+                        now=now,
+                        game_signals=game_signals,
+                    )
+
     except Exception as e:
-        log.error(f"Веб-сервер ошибка: {e}")
+        print(f"Error {sport}: {e}")
+
+def prune_history(history: dict) -> dict:
+    cutoff = datetime.now(timezone.utc) - timedelta(days=HISTORY_KEEP_DAYS)
+    cleaned = {}
+    for k, v in history.items():
+        try:
+            t = datetime.fromisoformat(v.get("time", "2000-01-01"))
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=timezone.utc)
+            if t >= cutoff:
+                cleaned[k] = v
+        except Exception:
+            continue
+    return cleaned
 
 def main():
-    load_state()
-    log.info(f"ЗАПУЩЕН! {VERSION}")
-    start_msg = (
-        f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n"
-        f"🔄 НОВАЯ ЛОГИКА: покупка на ОТКАТЕ, а не на пампе\n"
-        f"💧 Мин. ликв: $30 000\n"
-        f"⏰ Возраст: 20-120 мин\n"
-        f"🎯 Тейк +30% / Стоп -15%\n"
-        f"📊 Трекер: 15 мин\n"
-        f"🌐 Сетей: {len(ALLOWED_CHAINS)}"
+    send(
+        "✅ <b>Спорт-бот v7 запущен</b>\n"
+        "🌐 Веб-сервис активен\n"
+        "🔍 Рынки: <b>1X2 + Фора + Тотал</b>\n"
+        "📚 Источники: <b>все букмекеры EU + UK + US</b>\n"
+        "Фильтры: Value vs Pinnacle + Steam + Cooldown\n"
+        "🏒 НХЛ | КХЛ | 🏀 НБА | ⚽ Топ-лиги | 🎾 Теннис\n\n"
+        "⚠️ Первый цикл только запоминает кэфы.\n"
+        "Сигналы появятся со 2-го цикла (\~15 мин)."
     )
-    send_telegram(start_msg)
-    threading.Thread(target=start_web_server, daemon=True).start()
+
+    last_check = 0
+    sent_signals = {}
+
     while True:
-        try:
-            now_str = datetime.now(timezone.utc).strftime("%H:%M:%S")
-            log.info(f"=== СКАН {now_str} ===")
-            scan_once()
-            check_tracked()
-            save_state()
-        except Exception as e:
-            log.error(f"Ошибка скана: {e}")
-        time.sleep(SCAN_INTERVAL)
+        check_updates()
+
+        if time.time() - last_check > 900:  # каждые 15 минут
+            history = load_json(HISTORY_FILE, {})
+            history = prune_history(history)
+
+            for sport in SPORTS:
+                check_sport(sport, history, sent_signals)
+                time.sleep(2.0)
+
+            save_json(HISTORY_FILE, history)
+            last_check = time.time()
+            print(f"Цикл завершён: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC")
+
+        time.sleep(4)
 
 if __name__ == "__main__":
     main()
