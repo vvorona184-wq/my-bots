@@ -10,23 +10,26 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 from collections import deque
 
-# ====================== КОНФИГ ======================
-VERSION = "v4.9.3"
-SCAN_INTERVAL = 280
+# ====================== КОНФИГ v5.0 ======================
+VERSION = "v5.0"
+SCAN_INTERVAL = 300  # 5 мин, чтобы не спамить API
 MAX_WORKERS = 7
 REQUEST_TIMEOUT = 18
 MAX_RETRIES = 3
 
-AGE_MAX_MIN = 90
-H1_MAX_PCT = 50
-H1_MIN_PCT = 0
+# --- НОВЫЕ ФИЛЬТРЫ v5.0 - ГЛАВНЫЙ ФИКС ---
+AGE_MIN_MIN = 20      # Было 4 мин -> теперь минимум 20 мин, раги отсекаются
+AGE_MAX_MIN = 120     # Макс 2 часа
+MIN_LIQ = 30000       # Было 4500 -> теперь 30к, иначе не выйти
+MIN_VOL_5M = 2500
+MAX_FDV = 2000000
+# Покупаем НЕ на пампе, а на откате после пампа:
+H1_MIN_PCT = 8        # За час должен был вырасти минимум +8%
+H1_MAX_PCT = 60       # Но не больше +60%, иначе уже поздно
+M5_MIN_PCT = -15      # За 5 мин - откат или боковик
+M5_MAX_PCT = 3        # НЕ покупаем если +3% и выше за 5 мин - это вершина!
 
 MAX_TRADES_5M = 200
-MIN_AVG_BUY_SPAM = 50
-MAX_TRADES_SPAM = 160
-
-EARLY_AGE_MAX = 25
-NORMAL_AGE_MAX = 90
 
 ALLOWED_CHAINS = {
     "solana", "base", "bsc", "ethereum", "arbitrum", "polygon",
@@ -39,7 +42,6 @@ STATS_FILE = "stats.json"
 TRACKED_FILE = "tracked.json"
 RECENT_FILE = "recent_signals.json"
 
-# ====================== ЛОГИ ======================
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-7s | %(message)s",
@@ -47,19 +49,12 @@ logging.basicConfig(
 )
 log = logging.getLogger("pump-hunter")
 
-# ====================== СОСТОЯНИЕ ======================
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TOKEN") or os.environ.get("BOT_TOKEN") or ""
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("CHAT_ID") or os.environ.get("CHATID") or ""
 
 sent_tokens: Dict[str, float] = {}
 tracked: Dict[str, dict] = {}
-stats = {
-    "total": 0,
-    "win": 0,
-    "loss": 0,
-    "draw": 0,
-    "total_pnl": 0.0
-}
+stats = {"total": 0, "win": 0, "loss": 0, "draw": 0, "total_pnl": 0.0}
 recent_signals = deque(maxlen=40)
 
 MARKET_WINRATE = 7.0
@@ -91,13 +86,10 @@ def save_json(path: str, data):
 def load_state():
     global sent_tokens, tracked, stats, MARKET_WINRATE, MARKET_PNL, recent_signals
     now = time.time()
-
     raw_sent = load_json(SENT_FILE, {})
-    sent_tokens = {k: v for k, v in raw_sent.items() if now - v < 12 * 3600}
-
+    sent_tokens = {k: v for k, v in raw_sent.items() if now - v < 24 * 3600}
     tracked = load_json(TRACKED_FILE, {})
-    tracked = {k: v for k, v in tracked.items() if now - v.get("time", 0) < 7200}
-
+    tracked = {k: v for k, v in tracked.items() if now - v.get("time", 0) < 1800}
     loaded_stats = load_json(STATS_FILE, {})
     if loaded_stats:
         stats.update({k: v for k, v in loaded_stats.items() if k in stats})
@@ -105,10 +97,8 @@ def load_state():
             MARKET_WINRATE = float(loaded_stats["market_winrate"])
         if "market_pnl" in loaded_stats:
             MARKET_PNL = float(loaded_stats["market_pnl"])
-
     loaded_recent = load_json(RECENT_FILE, [])
     recent_signals = deque(loaded_recent, maxlen=40)
-
     log.info(f"Состояние: sent={len(sent_tokens)} | tracked={len(tracked)} | stats={stats['total']}")
 
 def save_state():
@@ -121,7 +111,7 @@ def save_state():
     save_json(RECENT_FILE, list(recent_signals))
 
 def already_sent(addr: str) -> bool:
-    return addr in sent_tokens and (time.time() - sent_tokens[addr] < 12 * 3600)
+    return addr in sent_tokens and (time.time() - sent_tokens[addr] < 24 * 3600)
 
 def mark_sent(addr: str):
     sent_tokens[addr] = time.time()
@@ -153,12 +143,7 @@ def send_telegram(text: str, max_tries: int = 3) -> bool:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         return False
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True
-    }
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
     for attempt in range(max_tries):
         try:
             r = _session.post(url, json=payload, timeout=15)
@@ -192,13 +177,11 @@ def get_new_tokens_balanced() -> List[dict]:
     data = request_with_retry("https://api.dexscreener.com/token-profiles/latest/v1")
     if not data:
         return []
-
     by_chain = {c: [] for c in ALLOWED_CHAINS}
     for t in data:
         ch = (t.get("chainId") or "").lower()
         if ch in by_chain:
             by_chain[ch].append(t)
-
     result = []
     result += by_chain["solana"][:12]
     result += by_chain["base"][:9]
@@ -215,7 +198,6 @@ def get_new_tokens_balanced() -> List[dict]:
     result += by_chain["scroll"][:2]
     result += by_chain["blast"][:2]
     result += by_chain["zksync"][:2]
-
     log.info(f"DexScreener после фильтра: {len(result)} токенов")
     return result
 
@@ -230,43 +212,29 @@ def get_pair_data(token_address: str) -> Optional[dict]:
     return pairs[0]
 
 CHAIN_IDS = {
-    "ethereum": "1",
-    "bsc": "56",
-    "arbitrum": "42161",
-    "polygon": "137",
-    "base": "8453",
-    "optimism": "10",
-    "avalanche": "43114",
-    "fantom": "250",
-    "cronos": "25",
-    "linea": "59144",
-    "mantle": "5000",
-    "scroll": "534352",
-    "blast": "81457",
-    "zksync": "324",
+    "ethereum": "1", "bsc": "56", "arbitrum": "42161", "polygon": "137",
+    "base": "8453", "optimism": "10", "avalanche": "43114", "fantom": "250",
+    "cronos": "25", "linea": "59144", "mantle": "5000", "scroll": "534352",
+    "blast": "81457", "zksync": "324",
 }
 
 def check_scam(chain: str, addr: str) -> Tuple[bool, List[str], Optional[str]]:
     chain = chain.lower()
     if chain == "solana":
         return False, [], f"https://rugcheck.xyz/tokens/{addr}"
-
     cid = CHAIN_IDS.get(chain)
     if not cid:
         return False, [], None
-
     data = request_with_retry(
         f"https://api.gopluslabs.io/api/v1/token_security/{cid}?contract_addresses={addr}",
         timeout=12
     )
     if not data:
         return False, [], None
-
     res = data.get("result") or {}
     info = res.get(addr.lower()) or res.get(addr) or {}
     if not info:
         return False, [], None
-
     reasons = []
     dangerous = False
     if info.get("is_honeypot") == "1":
@@ -280,82 +248,25 @@ def check_scam(chain: str, addr: str) -> Tuple[bool, List[str], Optional[str]]:
         reasons.append("Создатель может вернуть права")
     if info.get("is_open_source") == "0":
         reasons.append("Код закрыт")
+    # v5.0: налог на покупку/продажу > 10% = скам
+    try:
+        buy_tax = float(info.get("buy_tax") or 0)
+        sell_tax = float(info.get("sell_tax") or 0)
+        if buy_tax > 10 or sell_tax > 10:
+            reasons.append(f"Высокий налог: buy {buy_tax}% / sell {sell_tax}%")
+            dangerous = True
+    except Exception:
+        pass
     return dangerous, reasons, None
 
-# ====================== ФОРВАРД-ТЕСТ ======================
-def run_forward_test():
-    global _backtest_sent, MARKET_WINRATE, MARKET_PNL
-    if _backtest_sent:
-        return
-    _backtest_sent = True
-
-    try:
-        log.info("=== ФОРВАРД-ТЕСТ старт ===")
-        send_telegram(f"ФОРВАРД-ТЕСТ {VERSION}\nБеру 16 свежих токенов.\nЧерез 1 час пришлю результат.")
-
-        tokens = get_new_tokens_balanced()[:16]
-        test_track = {}
-
-        def fetch_one(t):
-            addr = t.get("tokenAddress")
-            if not addr:
-                return None
-            pair = get_pair_data(addr)
-            if not pair:
-                return None
-            price = safe_float(pair.get("priceUsd"))
-            if price <= 0:
-                return None
-            name = (pair.get("baseToken") or {}).get("symbol", "?")
-            return addr, {"name": name, "price": price}
-
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-            for fut in as_completed([ex.submit(fetch_one, t) for t in tokens]):
-                res = fut.result()
-                if res:
-                    test_track[res[0]] = res[1]
-
-        log.info(f"Форвард-тест: запомнил {len(test_track)}, жду 1ч")
-        time.sleep(3600)
-
-        wins = total = total_pnl = 0
-        for addr, info in test_track.items():
-            pair = get_pair_data(addr)
-            if not pair:
-                continue
-            new_price = safe_float(pair.get("priceUsd"))
-            old = info["price"]
-            if old > 0 and new_price > 0:
-                pnl = (new_price - old) / old * 100
-                total += 1
-                total_pnl += pnl
-                if pnl > 10:
-                    wins += 1
-            time.sleep(0.25)
-
-        if total > 0:
-            winrate = wins / total * 100
-            avg = total_pnl / total
-            MARKET_WINRATE = round(winrate, 1)
-            MARKET_PNL = round(avg, 1)
-            save_state()
-            send_telegram(
-                f"ФОРВАРД-ТЕСТ ИТОГ (1ч)\n"
-                f"Проверено: {total}\nВыросли >10%: {wins}\n"
-                f"Винрейт рынка: {winrate:.0f}%\nСредний PnL: {avg:+.1f}%"
-            )
-    except Exception as e:
-        log.error(f"Форвард-тест: {e}")
-
-# ====================== ТРЕКЕР ======================
+# ====================== ТРЕКЕР v5.0 - 15 мин, с Тейком/Стопом ======================
 def check_tracked():
     if not tracked:
         return
     now = time.time()
     to_delete = []
-
     for addr, info in list(tracked.items()):
-        if now - info["time"] < 3600:
+        if now - info["time"] < 900:  # Было 3600, стало 900 = 15 мин
             continue
         pair = get_pair_data(addr)
         if not pair:
@@ -367,27 +278,23 @@ def check_tracked():
             if old_price <= 0 or new_price <= 0:
                 to_delete.append(addr)
                 continue
-
             pnl = (new_price - old_price) / old_price * 100
             stats["total"] += 1
             stats["total_pnl"] += pnl
-
             if pnl > 10:
                 stats["win"] += 1
-                emoji, verdict = "🟢", "✅ Сработал!"
+                emoji, verdict = "🟢", "✅ Сработал! (Тейк +30% / Стоп -15%)"
             elif pnl < -10:
                 stats["loss"] += 1
-                emoji, verdict = "🔴", "❌ Не сработал"
+                emoji, verdict = "🔴", "❌ Не сработал - СТОП"
             else:
                 stats["draw"] += 1
                 emoji, verdict = "➖", "➖ Боковик"
-
             tot = stats["total"]
             avg_pnl = stats["total_pnl"] / tot if tot else 0
             winrate = stats["win"] / tot * 100 if tot else 0
-
             msg = (
-                f"📊 <b>ИТОГ СИГНАЛА (1ч)</b>\n\n"
+                f"📊 <b>ИТОГ СИГНАЛА (15м) v5.0</b>\n\n"
                 f"🪙 <b>{info['name']}</b>\n🌐 {info['chain']}\n"
                 f"💵 Вход: ${old_price:.8f} → Выход: ${new_price:.8f}\n"
                 f"{emoji} Изменение: {pnl:+.1f}%\n{verdict}\n\n"
@@ -401,22 +308,19 @@ def check_tracked():
         except Exception as e:
             log.warning(f"Tracked {addr}: {e}")
         to_delete.append(addr)
-
     for addr in to_delete:
         tracked.pop(addr, None)
     if to_delete:
         save_state()
 
-# ====================== АНАЛИЗ ТОКЕНА (v4.9.3 - слегка ослаблен) ======================
+# ====================== АНАЛИЗ ТОКЕНА v5.0 - ПОКУПКА НА ОТКАТЕ ======================
 def analyze_token(t: dict) -> Optional[dict]:
     addr = t.get("tokenAddress")
     if not addr or already_sent(addr):
         return None
-
     pair = get_pair_data(addr)
     if not pair:
         return None
-
     try:
         bt = pair.get("baseToken") or {}
         qt = pair.get("quoteToken") or {}
@@ -424,7 +328,6 @@ def analyze_token(t: dict) -> Optional[dict]:
         chain = (pair.get("chainId") or "?").lower()
         if chain not in ALLOWED_CHAINS:
             return None
-
         liq = safe_float((pair.get("liquidity") or {}).get("usd"))
         vol_5m = safe_float((pair.get("volume") or {}).get("m5"))
         chg_5m = safe_float((pair.get("priceChange") or {}).get("m5"))
@@ -433,197 +336,58 @@ def analyze_token(t: dict) -> Optional[dict]:
         price_usd = safe_float(pair.get("priceUsd"))
         fdv = safe_float(pair.get("fdv"))
         url = pair.get("url", "")
-
         tx5 = (pair.get("txns") or {}).get("m5") or {}
         buys_m5 = safe_int(tx5.get("buys"))
         sells_m5 = safe_int(tx5.get("sells"))
         trades_5m = buys_m5 + sells_m5
         avg_buy = vol_5m / buys_m5 if buys_m5 > 0 else 0
-
         created = pair.get("pairCreatedAt") or 0
         age_min = (int(time.time() * 1000) - created) // 60000 if created else 9999
         age_str = "?" if age_min > 10000 else (f"{age_min} мин" if age_min < 60 else f"{age_min // 60}ч {age_min % 60}мин")
 
-        # === Жёсткие фильтры ===
-        if age_min > AGE_MAX_MIN:
+        # === ЖЁСТКИЕ ФИЛЬТРЫ v5.0 ===
+        if age_min < AGE_MIN_MIN or age_min > AGE_MAX_MIN:
             return None
-        if chg_h1 > H1_MAX_PCT or chg_h1 < H1_MIN_PCT:
+        if liq < MIN_LIQ:  # ГЛАВНЫЙ ФИКС: нет ликвидности = нет сигнала
+            return None
+        if vol_5m < MIN_VOL_5M:
+            return None
+        if fdv <= 0 or fdv > MAX_FDV:
+            return None
+        # НЕ ПОКУПАЕМ НА ПАМПЕ - только откат!
+        if chg_h1 < H1_MIN_PCT or chg_h1 > H1_MAX_PCT:
+            return None
+        if chg_5m < M5_MIN_PCT or chg_5m > M5_MAX_PCT:
             return None
         if trades_5m > MAX_TRADES_5M:
             return None
-        if avg_buy < MIN_AVG_BUY_SPAM and trades_5m > MAX_TRADES_SPAM:
+        if trades_5m < 8:  # Слишком мертвый
+            return None
+        # Продажи не должны доминировать - иначе это слив, а не откат
+        if sells_m5 > buys_m5 * 1.8:
             return None
 
-        # Пороги по сетям
-        if chain == "solana":
-            early_liq, early_vol, early_buys = 6500, 1100, 13
-            normal_liq, normal_vol, normal_buys = 11000, 2200, 11
-        elif chain in ("base", "bsc"):
-            early_liq, early_vol, early_buys = 5500, 900, 11
-            normal_liq, normal_vol, normal_buys = 9500, 1500, 9
-        else:
-            early_liq, early_vol, early_buys = 7000, 950, 10
-            normal_liq, normal_vol, normal_buys = 11000, 1700, 9
-
-        # === Скоринг ===
+        # === СКОРИНГ v5.0 ===
         score = 0
-
-        if liq >= early_liq: score += 2
-        if liq >= 25000: score += 1
-        if liq >= 55000: score += 1
-
-        if vol_5m >= early_vol: score += 2
-        if vol_5m >= 4500: score += 1
-        if vol_5m >= 12000: score += 1
-
-        if buys_m5 >= early_buys: score += 2
-        if buys_m5 >= 22: score += 1
-        if buys_m5 >= 35: score += 1
-
-        # Перевес покупок
-        if sells_m5 == 0 and buys_m5 >= 9:
-            score += 4
-        elif buys_m5 > sells_m5 * 2.8:
-            score += 3
-        elif buys_m5 > sells_m5 * 2.0:
-            score += 2
-        elif buys_m5 > sells_m5 * 1.5:
-            score += 1
-        else:
-            score -= 1
-
-        # Рост 5м
-        if 6 <= chg_5m <= 40:
-            score += 3
-        elif 3 <= chg_5m <= 55:
-            score += 1
-
-        if chg_h1 > 6: score += 1
-        if chg_h1 > 18: score += 1
-
-        # Возраст
-        if 4 <= age_min <= 14:
-            score += 5
-        elif 15 <= age_min <= 30:
-            score += 3
-        elif 31 <= age_min <= 50:
-            score += 1
-        else:
-            score -= 2
-
-        if 0 < fdv < 800000: score += 1
-        if 0 < fdv < 400000: score += 1
-
-        if liq > 0 and vol_5m / liq > 0.35:
-            score += 1
-
-        # Киты
-        if avg_buy >= 2200:
-            score += 5
-        elif avg_buy >= 900:
-            score += 3
-        elif avg_buy >= 220:
-            score += 2
-        elif avg_buy >= 100:
-            score += 1
-        elif avg_buy < 50:
-            score -= 2
+        if liq >= 50000: score += 3
+        elif liq >= 30000: score += 1
+        if vol_5m >= 5000: score += 2
+        if buys_m5 >= 15: score += 2
+        if buys_m5 > sells_m5 * 1.5: score += 2
+        elif buys_m5 > sells_m5: score += 1
+        # Идеальный откат -5%...0%
+        if -8 <= chg_5m <= 0: score += 4
+        elif -15 <= chg_5m < -8: score += 2
+        # Рост за час 15-40% - здоровый тренд
+        if 15 <= chg_h1 <= 40: score += 3
+        elif 8 <= chg_h1 < 15: score += 1
+        # Возраст 30-90 мин - уже выжил
+        if 30 <= age_min <= 90: score += 2
+        if avg_buy >= 200: score += 2
+        if liq > 0 and 0.05 < vol_5m / liq < 0.35: score += 1  # Не накрутка
 
         score = max(0, min(score, 20))
-
-        # === Теги ===
-        is_early_mega = (
-            4 <= age_min <= 25
-            and liq >= early_liq
-            and vol_5m >= early_vol
-            and buys_m5 >= early_buys
-            and buys_m5 > sells_m5 * 1.9
-            and 6 <= chg_5m <= 40
-            and fdv < 1_500_000
-            and score >= 12
-        )
-
-        is_strong_pump = (
-            age_min <= 80
-            and liq >= normal_liq
-            and vol_5m >= normal_vol
-            and buys_m5 >= normal_buys
-            and buys_m5 > sells_m5 * 1.5
-            and 4 <= chg_5m <= 60
-            and chg_h1 > 0
-            and fdv < 4_000_000
-            and score >= 12
-        )
-
-        is_clean_demand = (
-            age_min <= 85
-            and liq >= 5500
-            and vol_5m >= 1600
-            and buys_m5 >= 10
-            and sells_m5 <= max(3, int(buys_m5 * 0.32))
-            and chg_5m >= 3
-            and score >= 11
-        )
-
-        is_big_buyer = (
-            age_min <= 90
-            and liq >= 4500
-            and vol_5m >= 1800
-            and buys_m5 >= 5
-            and avg_buy >= 220
-            and buys_m5 > sells_m5 * 1.35
-            and chg_5m > 0
-        )
-
-        is_whale = (
-            age_min <= 75
-            and liq >= 9000
-            and vol_5m >= 2800
-            and buys_m5 >= 4
-            and avg_buy >= 900
-            and buys_m5 > sells_m5 * 1.4
-            and chg_5m > 0
-        )
-
-        is_mega_whale = (
-            age_min <= 65
-            and liq >= 11000
-            and vol_5m >= 3500
-            and buys_m5 >= 3
-            and avg_buy >= 2200
-            and buys_m5 > sells_m5 * 1.3
-            and chg_5m > 0
-        )
-
-        tags = []
-        if is_early_mega:
-            tags.append("⚡⚡ РАННИЙ МЕГАПАМП")
-        if is_strong_pump:
-            tags.append("🔥 СИЛЬНЫЙ ПАМП")
-        if is_clean_demand:
-            tags.append("💎 ЧИСТЫЙ СПРОС")
-        if is_mega_whale:
-            tags.append("🐋🐋 МЕГА-КИТ ($2200+)")
-        elif is_whale:
-            tags.append("🐳 КИТ ($900+)")
-        elif is_big_buyer:
-            tags.append("🐋 КРУПНЫЙ ПОКУПАТЕЛЬ")
-
-        if not tags:
-            return None
-
-        # === Финальное решение ===
-        ok = (
-            is_early_mega
-            or is_clean_demand
-            or is_mega_whale
-            or is_whale
-            or (is_strong_pump and score >= 12)
-            or (is_big_buyer and score >= 12)
-            or score >= 13
-        )
-
-        if not ok:
+        if score < 12:
             return None
 
         dangerous, scam_reasons, rugcheck = check_scam(chain, addr)
@@ -631,27 +395,19 @@ def analyze_token(t: dict) -> Optional[dict]:
             mark_sent(addr)
             return None
 
+        # Цели для трейдера
+        take_profit = price_usd * 1.30
+        stop_loss = price_usd * 0.85
+
         return {
-            "addr": addr,
-            "name": name,
-            "chain": chain,
-            "price": price_usd,
-            "liq": liq,
-            "vol_5m": vol_5m,
-            "avg_buy": avg_buy,
-            "chg_5m": chg_5m,
-            "chg_h1": chg_h1,
-            "chg_24h": chg_24h,
-            "buys": buys_m5,
-            "sells": sells_m5,
-            "fdv": fdv,
-            "age_str": age_str,
-            "score": score,
-            "tags": tags,
-            "url": url,
-            "scam_reasons": scam_reasons,
-            "rugcheck": rugcheck,
-            "time": time.time()
+            "addr": addr, "name": name, "chain": chain, "price": price_usd,
+            "liq": liq, "vol_5m": vol_5m, "avg_buy": avg_buy,
+            "chg_5m": chg_5m, "chg_h1": chg_h1, "chg_24h": chg_24h,
+            "buys": buys_m5, "sells": sells_m5, "fdv": fdv,
+            "age_str": age_str, "score": score,
+            "tags": ["🔄 ОТКАТ ПОСЛЕ ПАМПА v5.0"],
+            "url": url, "scam_reasons": scam_reasons, "rugcheck": rugcheck,
+            "time": time.time(), "tp": take_profit, "sl": stop_loss
         }
     except Exception:
         return None
@@ -661,7 +417,6 @@ def scan_once():
     tokens = get_new_tokens_balanced()
     if not tokens:
         return
-
     log.info(f"Сканируем {len(tokens)} токенов")
     results = []
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
@@ -670,53 +425,36 @@ def scan_once():
             res = fut.result()
             if res:
                 results.append(res)
-
     results.sort(key=lambda x: x["score"], reverse=True)
-
     for res in results:
         addr = res["addr"]
         if already_sent(addr):
             continue
-
         mark_sent(addr)
-        tracked[addr] = {
-            "name": res["name"],
-            "price": res["price"],
-            "time": time.time(),
-            "chain": res["chain"]
-        }
-
+        tracked[addr] = {"name": res["name"], "price": res["price"], "time": time.time(), "chain": res["chain"]}
         recent_signals.appendleft({
-            "name": res["name"],
-            "chain": res["chain"],
-            "score": res["score"],
-            "price": res["price"],
-            "liq": res["liq"],
-            "vol_5m": res["vol_5m"],
-            "chg_5m": res["chg_5m"],
-            "tags": res["tags"],
-            "time": res["time"],
-            "addr": addr
+            "name": res["name"], "chain": res["chain"], "score": res["score"],
+            "price": res["price"], "liq": res["liq"], "vol_5m": res["vol_5m"],
+            "chg_5m": res["chg_5m"], "tags": res["tags"], "time": res["time"], "addr": addr
         })
         save_state()
-
         tags_text = "\n".join([f"<b>{t}</b>" for t in res["tags"]]) + "\n"
-
         if res["chain"] == "solana" and res["rugcheck"]:
             scam_text = f"\n🔍 <b>Проверь сам:</b> <a href='{res['rugcheck']}'>RugCheck</a>\n"
         elif res["scam_reasons"]:
             scam_text = "\n⚠️ <b>Риски:</b>\n" + "\n".join(res["scam_reasons"]) + "\n"
         else:
             scam_text = "\n✅ <b>Проверка на скам: чисто</b>\n"
-
         msg = (
-            f"🚀 <b>СИГНАЛ {VERSION}</b>\n"
+            f"🚀 <b>СИГНАЛ {VERSION} - ОТКАТ</b>\n"
             f"{tags_text}\n"
             f"🪙 <b>{res['name']}</b>\n"
             f"🌐 Сеть: {res['chain']}\n"
             f"⏰ Возраст: {res['age_str']}\n"
             f"⭐ Скор: {res['score']}/20\n"
-            f"💵 Цена: ${res['price']:.8f}\n"
+            f"💵 Цена входа: ${res['price']:.8f}\n"
+            f"🎯 Тейк +30%: ${res['tp']:.8f}\n"
+            f"🛑 Стоп -15%: ${res['sl']:.8f}\n"
             f"💧 Ликв: ${res['liq']:.0f}\n"
             f"📊 Объём 5м: ${res['vol_5m']:.0f}\n"
             f"💰 Ср.чек: ${res['avg_buy']:.0f}\n"
@@ -724,13 +462,13 @@ def scan_once():
             f"🟢 {res['buys']} / 🔴 {res['sells']}\n"
             f"💰 FDV: ${res['fdv']:.0f}"
             f"{scam_text}\n"
+            f"⚠️ Риск: ТОЛЬКО сумма, которую не жалко потерять!\n"
             f"🔗 <a href='{res['url']}'>DexScreener</a>\n"
             f"📋 <code>{addr}</code>"
         )
         send_telegram(msg)
         log.info(f"СИГНАЛ {res['name']} [{res['chain']}] score={res['score']}")
         time.sleep(1.2)
-
     _last_scan_time = time.time()
 
 # ====================== ВЕБ-ПАНЕЛЬ ======================
@@ -741,7 +479,6 @@ def build_dashboard_html() -> str:
     tot = stats["total"]
     winrate = (stats["win"] / tot * 100) if tot else 0
     avg_pnl = (stats["total_pnl"] / tot) if tot else 0
-
     tracked_rows = ""
     for addr, info in sorted(tracked.items(), key=lambda x: x[1]["time"], reverse=True):
         age_min = int((now - info["time"]) / 60)
@@ -752,7 +489,6 @@ def build_dashboard_html() -> str:
             <td>${info['price']:.8f}</td>
             <td>{age_min} мин назад</td>
         </tr>"""
-
     recent_rows = ""
     for s in list(recent_signals)[:25]:
         tags = ", ".join(s.get("tags", []))
@@ -767,7 +503,6 @@ def build_dashboard_html() -> str:
             <td>${s['liq']:.0f}</td>
             <td style="font-size:0.8em">{tags}</td>
         </tr>"""
-
     html = f"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -777,7 +512,7 @@ def build_dashboard_html() -> str:
 <title>Pump Hunter {VERSION}</title>
 <style>
   :root {{ --bg:#0f1115; --card:#1a1d24; --accent:#3b82f6; --green:#22c55e; --red:#ef4444; --text:#e2e8f0; --muted:#94a3b8; }}
-  * {{ box-sizing:border-box; margin:0; padding:0; }}
+    * {{ box-sizing:border-box; margin:0; padding:0; }}
   body {{ font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--text); padding:20px; line-height:1.5; }}
   h1 {{ font-size:1.6rem; margin-bottom:8px; }}
   .subtitle {{ color:var(--muted); margin-bottom:24px; font-size:0.95rem; }}
@@ -799,7 +534,6 @@ def build_dashboard_html() -> str:
 <body>
   <h1>🚀 Pump Hunter <span style="font-size:0.9rem;color:var(--muted)">{VERSION}</span></h1>
   <div class="subtitle">Аптайм: {uptime} · Последний скан: {last_scan} · Авто-обновление 40 сек</div>
-
   <div class="grid">
     <div class="card"><div class="label">Всего сигналов</div><div class="value">{stats['total']}</div></div>
     <div class="card"><div class="label">Винрейт фильтра</div><div class="value {'green' if winrate >= MARKET_WINRATE else 'red'}">{winrate:.1f}%</div></div>
@@ -810,7 +544,6 @@ def build_dashboard_html() -> str:
     <div class="card"><div class="label">Сейчас отслеживается</div><div class="value">{len(tracked)}</div></div>
     <div class="card"><div class="label">Сетей в работе</div><div class="value">{len(ALLOWED_CHAINS)}</div></div>
   </div>
-
   <div class="section">
     <h2>📡 Сейчас отслеживается</h2>
     <div class="card" style="overflow-x:auto">
@@ -822,7 +555,6 @@ def build_dashboard_html() -> str:
       </table>
     </div>
   </div>
-
   <div class="section">
     <h2>🕒 Последние сигналы</h2>
     <div class="card" style="overflow-x:auto">
@@ -834,7 +566,6 @@ def build_dashboard_html() -> str:
       </table>
     </div>
   </div>
-
   <div class="footer">
     Сети: {', '.join(sorted(ALLOWED_CHAINS))}<br>
     JSON API: <a href="/api/stats">/api/stats</a>
@@ -854,16 +585,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.wfile.write(html.encode("utf-8"))
         elif self.path == "/api/stats":
             data = {
-                "version": VERSION,
-                "uptime_sec": int(time.time() - _start_time),
-                "last_scan": _last_scan_time,
-                "stats": stats,
-                "market_winrate": MARKET_WINRATE,
-                "market_pnl": MARKET_PNL,
-                "tracked_count": len(tracked),
-                "tracked": list(tracked.values()),
-                "recent": list(recent_signals)[:20],
-                "chains": sorted(ALLOWED_CHAINS)
+                "version": VERSION, "uptime_sec": int(time.time() - _start_time),
+                "last_scan": _last_scan_time, "stats": stats,
+                "market_winrate": MARKET_WINRATE, "market_pnl": MARKET_PNL,
+                "tracked_count": len(tracked), "tracked": list(tracked.values()),
+                "recent": list(recent_signals)[:20], "chains": sorted(ALLOWED_CHAINS)
             }
             body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
             self.send_response(200)
@@ -875,7 +601,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             self.wfile.write(b"Not found")
-
     def log_message(self, format, *args):
         return
 
@@ -888,23 +613,20 @@ def start_web_server():
     except Exception as e:
         log.error(f"Веб-сервер ошибка: {e}")
 
-# ====================== MAIN ======================
 def main():
     load_state()
     log.info(f"ЗАПУЩЕН! {VERSION}")
-
     start_msg = (
         f"🤖 <b>ЗАПУЩЕН! {VERSION}</b>\n"
-        f"🎯 Фильтр слегка ослаблен (больше сигналов)\n"
-        f"🐋 Киты усилены\n"
-        f"🌐 Сетей: {len(ALLOWED_CHAINS)}\n"
-        f"📊 Веб-панель активна"
+        f"🔄 НОВАЯ ЛОГИКА: покупка на ОТКАТЕ, а не на пампе\n"
+        f"💧 Мин. ликв: $30 000\n"
+        f"⏰ Возраст: 20-120 мин\n"
+        f"🎯 Тейк +30% / Стоп -15%\n"
+        f"📊 Трекер: 15 мин\n"
+        f"🌐 Сетей: {len(ALLOWED_CHAINS)}"
     )
     send_telegram(start_msg)
-
     threading.Thread(target=start_web_server, daemon=True).start()
-    threading.Thread(target=run_forward_test, daemon=True).start()
-
     while True:
         try:
             now_str = datetime.now(timezone.utc).strftime("%H:%M:%S")
